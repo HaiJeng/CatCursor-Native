@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -30,6 +31,11 @@ static int g_unhookCalls = 0;
 static int g_failCreateWindowAt = -1;
 static int g_createWindowCalls = 0;
 static BOOL g_presentResult = TRUE;
+static bool g_fakeDisplay = false;
+static UINT g_displayDpi = 192;
+static DWORD g_displayHz = 120;
+static RECT g_displayRect{0, 0, 1920, 1080};
+static int g_displayInfoCalls = 0;
 static std::wstring g_lastTrayTip;
 static void (*g_onMessageBox)() = nullptr;
 
@@ -116,6 +122,49 @@ BOOL WINAPI CatTestUnhookWindowsHookEx(HHOOK hook) {
     return TRUE;
 }
 
+HRESULT WINAPI CatTestGetDpiForMonitor(HMONITOR mon, int type, UINT* dx, UINT* dy) {
+    if (g_fakeDisplay) {
+        *dx = *dy = g_displayDpi;
+        return S_OK;
+    }
+    using RealFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static RealFn real = []() {
+        HMODULE module = LoadLibraryW(L"shcore.dll");
+        return module ? reinterpret_cast<RealFn>(GetProcAddress(module, "GetDpiForMonitor")) : nullptr;
+    }();
+    return real ? real(mon, type, dx, dy) : E_FAIL;
+}
+
+HMODULE WINAPI CatTestLoadLibraryW(LPCWSTR name) {
+    if (g_fakeDisplay && name && wcscmp(name, L"shcore.dll") == 0) return reinterpret_cast<HMODULE>(1);
+    return LoadLibraryW(name);
+}
+
+FARPROC WINAPI CatTestGetProcAddress(HMODULE module, LPCSTR name) {
+    if (module == reinterpret_cast<HMODULE>(1) && name && std::strcmp(name, "GetDpiForMonitor") == 0) {
+        return reinterpret_cast<FARPROC>(&CatTestGetDpiForMonitor);
+    }
+    return GetProcAddress(module, name);
+}
+
+BOOL WINAPI CatTestGetMonitorInfoW(HMONITOR mon, LPMONITORINFO info) {
+    if (!g_fakeDisplay) return GetMonitorInfoW(mon, info);
+    ++g_displayInfoCalls;
+    if (info->cbSize != sizeof(MONITORINFO) && info->cbSize != sizeof(MONITORINFOEXW)) return FALSE;
+    info->rcMonitor = g_displayRect;
+    info->rcWork = g_displayRect;
+    info->dwFlags = MONITORINFOF_PRIMARY;
+    return TRUE;
+}
+
+BOOL WINAPI CatTestEnumDisplaySettingsW(LPCWSTR device, DWORD mode, DEVMODEW* dm) {
+    if (!g_fakeDisplay) return EnumDisplaySettingsW(device, mode, dm);
+    (void)device; (void)mode;
+    if (!dm || dm->dmSize < sizeof(DEVMODEW)) return FALSE;
+    dm->dmDisplayFrequency = g_displayHz;
+    return TRUE;
+}
+
 BOOL WINAPI CatTestUpdateLayeredWindow(HWND hwnd, HDC screen, POINT* dst, SIZE* size,
                                        HDC source, POINT* src, COLORREF key, BLENDFUNCTION* blend, DWORD flags) {
     (void)hwnd; (void)screen; (void)dst; (void)size; (void)source;
@@ -132,6 +181,10 @@ HWND WINAPI CatTestCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD s
 }
 
 #define CreateWindowExW CatTestCreateWindowExW
+#define GetProcAddress CatTestGetProcAddress
+#define LoadLibraryW CatTestLoadLibraryW
+#define EnumDisplaySettingsW CatTestEnumDisplaySettingsW
+#define GetMonitorInfoW CatTestGetMonitorInfoW
 #define UpdateLayeredWindow CatTestUpdateLayeredWindow
 #define UnhookWindowsHookEx CatTestUnhookWindowsHookEx
 #define SetWindowsHookExW CatTestSetWindowsHookExW
@@ -156,6 +209,10 @@ HWND WINAPI CatTestCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD s
 #undef UnhookWindowsHookEx
 #undef CreateWindowExW
 #undef UpdateLayeredWindow
+#undef GetMonitorInfoW
+#undef EnumDisplaySettingsW
+#undef LoadLibraryW
+#undef GetProcAddress
 
 namespace {
 
@@ -188,6 +245,11 @@ void resetFakes() {
     g_failCreateWindowAt = -1;
     g_createWindowCalls = 0;
     g_presentResult = TRUE;
+    g_fakeDisplay = false;
+    g_displayDpi = 192;
+    g_displayHz = 120;
+    g_displayRect = RECT{0, 0, 1920, 1080};
+    g_displayInfoCalls = 0;
     g_lastTrayTip.clear();
     g_onMessageBox = nullptr;
 }
@@ -582,6 +644,37 @@ void testResumePresentFailureDoesNotReapplyCursor() {
     CHECK(name, g_lastTrayTip.find(L"呈现") != std::wstring::npos);
 }
 
+void testDisplaySettingsRefreshWithoutMonitorChange() {
+    const char* name = "display-settings-refresh-without-monitor-change";
+    AppFixture f;
+    f.app.autoPauseFullscreen = false;
+    g_fakeDisplay = true;
+    f.app.updateMonitorFor(POINT{100, 100});
+    CHECK(name, f.app.dpiScale == 2.0);
+    CHECK(name, f.app.monHz == 120);
+
+    g_displayHz = 144;
+    f.app.checkFullscreen();
+    CHECK(name, f.app.monHz == 144);
+
+    g_displayRect = RECT{0, 0, 2560, 1440};
+    f.app.checkFullscreen();
+    CHECK(name, f.app.monRect.right == 2560);
+    CHECK(name, f.app.viewW == 1280.0);
+    CHECK(name, f.app.viewH == 720.0);
+
+    g_displayDpi = 144;
+    f.app.checkFullscreen();
+    CHECK(name, f.app.dpiScale == 1.5);
+    CHECK(name, f.app.viewW == 2560.0 / 1.5);
+    CHECK(name, f.app.viewH == 1440.0 / 1.5);
+
+    uint32_t* bitsBefore = f.app.catWin.bits();
+    f.app.checkFullscreen();
+    CHECK(name, f.app.catWin.bits() == bitsBefore); // 设置未变时不重建 DIB。
+    g_fakeDisplay = false;
+}
+
 void testSelfTestNeverTouchesSystemCursor() {
     const char* name = "self-test-never-touches-system-cursor";
     AppFixture f;
@@ -609,6 +702,8 @@ void testNativeStylePropagatesRestoreFailure() {
 } // namespace
 
 int main() {
+    // 首次解析 shcore 时安装 DPI 替身；之后该替身会转发到真实实现。
+    testDisplaySettingsRefreshWithoutMonitorChange();
     testPartialFailureRestoresAndLatches();
     testRestoreFailureKeepsGuardEventAndWarns();
     testPauseRestoreFailureWarnsAndKeepsGuardEvent();

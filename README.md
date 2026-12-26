@@ -76,7 +76,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\run_cursor_safety_test.ps1
 .\CatCursor.exe --self-test
 
 # 运行性能与内存基准测试（默认 4 秒，输出到本目录 bench.log）
-.\CatCursor.exe --bench 4
+.\CatCursor.exe --bench 4 0        # 可选帧率：0=自动，30 或 60；输出实际帧间隔到 bench.log
 ```
 
 ---

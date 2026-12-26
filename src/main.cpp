@@ -1566,7 +1566,7 @@ int runSelfTest(HINSTANCE hInst) {
     return passed ? 0 : 3;
 }
 
-int runBench(HINSTANCE hInst, int seconds) {
+int runBench(HINSTANCE hInst, int seconds, int fpsCap) {
     App app;
     app.hInst = hInst;
     app.selfTest = true;
@@ -1581,6 +1581,10 @@ int runBench(HINSTANCE hInst, int seconds) {
 
     POINT center{GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2};
     app.updateMonitorFor(center);
+    app.fpsCap = fpsCap;
+    app.waitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!app.waitTimer) app.waitTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    if (!app.waitTimer) return 1;
 
     // Trim once after init
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
@@ -1588,46 +1592,67 @@ int runBench(HINSTANCE hInst, int seconds) {
     double start = nowMs();
     double end = start + seconds * 1000.0;
     std::vector<double> renderTimes;
-    renderTimes.reserve(static_cast<size_t>(seconds) * 140);
+    std::vector<double> frameIntervals;
+    renderTimes.reserve(static_cast<size_t>(seconds) * 170);
+    frameIntervals.reserve(renderTimes.capacity());
     int frames = 0;
     double cur = start;
+    double previousFrame = start;
+    app.lastMoveMs = start;
+    app.armNextTimer(start);
 
     app.coat = cat::CatCoat::Orange; // worst-case coat (with tabby stripes + clip!)
-    while ((cur = nowMs()) < end) {
+    while (true) {
+        DWORD wait = WaitForSingleObject(app.waitTimer, 1000);
+        if (wait != WAIT_OBJECT_0) break;
+        cur = nowMs();
+        if (cur >= end) break;
+        frameIntervals.push_back(cur - previousFrame);
+        previousFrame = cur;
         double phase = (cur - start) / 1000.0;
         POINT p{
             center.x + static_cast<LONG>(std::cos(phase * 2.5) * 360.0),
             center.y + static_cast<LONG>(std::sin(phase * 1.9) * 220.0)
         };
-        double t0 = nowMs();
-        app.pollPointer(p, t0);
+        app.pollPointer(p, cur);
+        app.lastMoveMs = cur; // 保持动态档，避免 benchmark 进入静止降频。
         if (frames == 60) {
             app.beginYarn((p.x - app.monRect.left) / app.dpiScale, (p.y - app.monRect.top) / app.dpiScale);
         } else if (frames == 180) {
-            app.releaseYarn(t0);
+            app.releaseYarn(cur);
         }
-        app.renderFrame(t0);
-        double dtRender = nowMs() - t0;
-        renderTimes.push_back(dtRender);
+        app.armNextTimer(cur);
+        app.renderFrame(cur);
+        renderTimes.push_back(nowMs() - cur);
         frames++;
-
-        // Pace to 120 Hz
-        Sleep(7);
     }
 
     std::sort(renderTimes.begin(), renderTimes.end());
+    std::sort(frameIntervals.begin(), frameIntervals.end());
     double sum = 0;
     for (double v : renderTimes) sum += v;
+    double intervalSum = 0;
+    for (double v : frameIntervals) intervalSum += v;
     double avg = renderTimes.empty() ? 0 : sum / renderTimes.size();
     double p50 = renderTimes.empty() ? 0 : renderTimes[renderTimes.size() / 2];
     double p95 = renderTimes.empty() ? 0 : renderTimes[static_cast<size_t>(renderTimes.size() * 0.95)];
     double mx  = renderTimes.empty() ? 0 : renderTimes.back();
+    double avgInterval = frameIntervals.empty() ? 0 : intervalSum / frameIntervals.size();
+    double p95Interval = frameIntervals.empty() ? 0 : frameIntervals[static_cast<size_t>(frameIntervals.size() * 0.95)];
+    double maxInterval = frameIntervals.empty() ? 0 : frameIntervals.back();
+    double fps = avgInterval > 0 ? 1000.0 / avgInterval : 0;
 
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
     std::ofstream log(getExeDir() + L"\\bench.log", std::ios::trunc);
     log << "frames=" << frames
+        << " fps=" << fps
+        << " target_hz=" << app.lastTargetHz_
+        << " monitor_hz=" << app.monHz
+        << " interval_avg_ms=" << avgInterval
+        << " interval_p95_ms=" << p95Interval
+        << " interval_max_ms=" << maxInterval
         << " avg_ms=" << avg
         << " p50_ms=" << p50
         << " p95_ms=" << p95
@@ -1673,8 +1698,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
     if (argc >= 2 && wcscmp(argv[1], L"--bench") == 0) {
         int sec = (argc >= 3) ? std::max(1, _wtoi(argv[2])) : 4;
+        int fps = (argc >= 4) ? _wtoi(argv[3]) : 0;
+        if (fps != 30 && fps != 60) fps = 0;
         freeArgs();
-        return runBench(hInst, sec);
+        return runBench(hInst, sec, fps);
     }
     freeArgs();
 

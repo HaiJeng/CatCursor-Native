@@ -115,6 +115,8 @@ inline void RenderPerfScope::finish() {
 } // namespace cat
 
 #ifdef CAT_PROFILE_ALLOCS
+// shortcut: only valid while the project stays a single translation unit; a second .cpp
+// would duplicate these replacement operators, so move counting to one owner first.
 void* operator new(size_t size) {
     cat::profileAllocations.fetch_add(1, std::memory_order_relaxed);
     if (void* p = std::malloc(size)) return p;

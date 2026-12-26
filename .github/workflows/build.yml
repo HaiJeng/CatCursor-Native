@@ -20,7 +20,7 @@ jobs:
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run safety regression tests
         shell: pwsh
@@ -44,7 +44,7 @@ jobs:
 
       - name: Upload portable executable
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: CatCursor-windows-x64
           path: |

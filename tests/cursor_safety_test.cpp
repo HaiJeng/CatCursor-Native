@@ -7,7 +7,9 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 
 static int g_setCalls = 0;
@@ -23,6 +25,12 @@ static int g_trayAddCalls = 0;
 static int g_trayFailuresRemaining = 0;
 static int g_sleepCalls = 0;
 static int g_destroyWindowCalls = 0;
+static int g_hookFailuresRemaining = 0;
+static int g_unhookCalls = 0;
+static int g_failCreateWindowAt = -1;
+static int g_createWindowCalls = 0;
+static BOOL g_presentResult = TRUE;
+static std::wstring g_lastTrayTip;
 static void (*g_onMessageBox)() = nullptr;
 
 BOOL WINAPI CatTestSetSystemCursor(HCURSOR cursor, DWORD id) {
@@ -66,6 +74,7 @@ BOOL WINAPI CatTestPostMessageW(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 BOOL WINAPI CatTestShellNotifyIconW(DWORD action, PNOTIFYICONDATAW data) {
     (void)data;
+    if (action == NIM_MODIFY && (data->uFlags & NIF_TIP)) g_lastTrayTip = data->szTip;
     if (action == NIM_ADD) {
         ++g_trayAddCalls;
         if (g_trayFailuresRemaining > 0) {
@@ -82,11 +91,50 @@ VOID WINAPI CatTestSleep(DWORD milliseconds) {
 }
 
 BOOL WINAPI CatTestDestroyWindow(HWND hwnd) {
-    (void)hwnd;
-    ++g_destroyWindowCalls;
+    if (hwnd == reinterpret_cast<HWND>(1)) {
+        ++g_destroyWindowCalls;
+        return TRUE;
+    }
+    return DestroyWindow(hwnd);
+}
+
+HHOOK WINAPI CatTestSetWindowsHookExW(int id, HOOKPROC proc, HINSTANCE instance, DWORD thread) {
+    (void)id;
+    (void)proc;
+    (void)instance;
+    (void)thread;
+    if (g_hookFailuresRemaining > 0) {
+        --g_hookFailuresRemaining;
+        return nullptr;
+    }
+    return reinterpret_cast<HHOOK>(1);
+}
+
+BOOL WINAPI CatTestUnhookWindowsHookEx(HHOOK hook) {
+    (void)hook;
+    ++g_unhookCalls;
     return TRUE;
 }
 
+BOOL WINAPI CatTestUpdateLayeredWindow(HWND hwnd, HDC screen, POINT* dst, SIZE* size,
+                                       HDC source, POINT* src, COLORREF key, BLENDFUNCTION* blend, DWORD flags) {
+    (void)hwnd; (void)screen; (void)dst; (void)size; (void)source;
+    (void)src; (void)key; (void)blend; (void)flags;
+    return g_presentResult;
+}
+
+HWND WINAPI CatTestCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style,
+                                   int x, int y, int w, int h, HWND parent, HMENU menu,
+                                   HINSTANCE instance, LPVOID param) {
+    ++g_createWindowCalls;
+    if (g_createWindowCalls - 1 == g_failCreateWindowAt) return nullptr;
+    return CreateWindowExW(ex, cls, title, style, x, y, w, h, parent, menu, instance, param);
+}
+
+#define CreateWindowExW CatTestCreateWindowExW
+#define UpdateLayeredWindow CatTestUpdateLayeredWindow
+#define UnhookWindowsHookEx CatTestUnhookWindowsHookEx
+#define SetWindowsHookExW CatTestSetWindowsHookExW
 #define Shell_NotifyIconW CatTestShellNotifyIconW
 #define Sleep CatTestSleep
 #define DestroyWindow CatTestDestroyWindow
@@ -104,6 +152,10 @@ BOOL WINAPI CatTestDestroyWindow(HWND hwnd) {
 #undef DestroyWindow
 #undef Sleep
 #undef Shell_NotifyIconW
+#undef SetWindowsHookExW
+#undef UnhookWindowsHookEx
+#undef CreateWindowExW
+#undef UpdateLayeredWindow
 
 namespace {
 
@@ -131,6 +183,12 @@ void resetFakes() {
     g_trayFailuresRemaining = 0;
     g_sleepCalls = 0;
     g_destroyWindowCalls = 0;
+    g_hookFailuresRemaining = 0;
+    g_unhookCalls = 0;
+    g_failCreateWindowAt = -1;
+    g_createWindowCalls = 0;
+    g_presentResult = TRUE;
+    g_lastTrayTip.clear();
     g_onMessageBox = nullptr;
 }
 
@@ -145,6 +203,14 @@ struct AppFixture {
         app.msgHwnd = reinterpret_cast<HWND>(1);
         app.guardProc = GetCurrentProcess();
         app.activeEvent = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+        WNDCLASSW sc{};
+        sc.lpfnWndProc = DefWindowProcW;
+        sc.hInstance = app.hInst;
+        sc.lpszClassName = L"CatCursorSafetyTestSprite";
+        RegisterClassW(&sc);
+        app.catWin.create(app.hInst, sc.lpszClassName);
+        app.catWin.canvas().setScratch(&app.sharedScratch);
+        app.catWin.ensureSize(64, 64);
         g_app = &app;
     }
 
@@ -159,6 +225,14 @@ struct AppFixture {
 
 bool eventIsSignaled(App& app) {
     return WaitForSingleObject(app.activeEvent, 0) == WAIT_OBJECT_0;
+}
+
+void prepareRender(App& app) {
+    app.drawn = false;
+    ResetEvent(app.activeEvent); // 正常运行时尚未替换光标。
+    app.trayAdded = true;
+    app.updateMonitorFor(POINT{100, 100});
+    app.ensureController(100, 100, 1000.0);
 }
 
 void testPartialFailureRestoresAndLatches() {
@@ -400,6 +474,114 @@ void testAliveOrClosingGuardDoesNotDestroyWindow() {
     }
 }
 
+void testResumeHookFailureStaysPausedWithRetry() {
+    const char* name = "resume-hook-failure-stays-paused-with-retry";
+    AppFixture f;
+    f.app.trayAdded = true;
+    f.app.togglePause(); // 先进入暂停，避免首次安装钩子。
+    CHECK(name, f.app.suspended);
+    g_hookFailuresRemaining = 1;
+    int setsBeforeResume = g_setCalls;
+
+    f.app.togglePause();
+    CHECK(name, f.app.userPaused);
+    CHECK(name, f.app.suspended);
+    CHECK(name, f.app.mouseHook == nullptr);
+    CHECK(name, g_setCalls == setsBeforeResume);
+    CHECK(name, g_lastTrayTip.find(L"钩子") != std::wstring::npos);
+
+    f.app.togglePause();
+    CHECK(name, !f.app.userPaused);
+    CHECK(name, !f.app.suspended);
+    CHECK(name, f.app.mouseHook != nullptr);
+}
+
+std::wstring selfTestLogPath() {
+    return getExeDir() + L"\\test.log";
+}
+
+std::string readSelfTestLog() {
+    std::ifstream file(selfTestLogPath(), std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+void testSelfTestWindowFailureLogsFailure() {
+    const char* name = "self-test-window-failure-logs-failure";
+    resetFakes();
+    DeleteFileW(selfTestLogPath().c_str());
+    g_failCreateWindowAt = 0;
+
+    int result = runSelfTest(GetModuleHandleW(nullptr));
+    std::string log = readSelfTestLog();
+    CHECK(name, result != 0);
+    CHECK(name, log.find("status=fail") != std::string::npos);
+}
+
+void testSelfTestFullscreenWindowFailureIsNotSuccess() {
+    const char* name = "self-test-fullscreen-window-failure-is-not-success";
+    resetFakes();
+    DeleteFileW(selfTestLogPath().c_str());
+    g_failCreateWindowAt = 3; // 猫和毛线球之后的全屏测试窗口。
+
+    int result = runSelfTest(GetModuleHandleW(nullptr));
+    std::string log = readSelfTestLog();
+    CHECK(name, g_createWindowCalls == 4);
+    CHECK(name, result == 3);
+    CHECK(name, log.find("status=fail") != std::string::npos);
+    CHECK(name, log.find("fs_detect=false") != std::string::npos);
+}
+
+void testFirstPresentFailureDoesNotTakeOverCursor() {
+    const char* name = "first-present-failure-does-not-take-over-cursor";
+    AppFixture f;
+    prepareRender(f.app);
+    g_presentResult = FALSE;
+
+    f.app.renderFrame(1016.0);
+    CHECK(name, !f.app.drawn);
+    CHECK(name, g_setCalls == 0);
+    CHECK(name, !f.app.suspended);
+
+    g_presentResult = TRUE;
+    f.app.renderFrame(1032.0);
+    CHECK(name, f.app.drawn);
+    CHECK(name, g_setCalls > 0);
+}
+
+void testRuntimePresentFailureRestoresAndPauses() {
+    const char* name = "runtime-present-failure-restores-and-pauses";
+    AppFixture f;
+    prepareRender(f.app);
+    f.app.renderFrame(1016.0);
+    CHECK(name, f.app.drawn);
+    int setsBeforeFailure = g_setCalls;
+    g_presentResult = FALSE;
+
+    f.app.renderFrame(1032.0);
+    CHECK(name, f.app.userPaused);
+    CHECK(name, f.app.suspended);
+    CHECK(name, g_restoreCalls == 1);
+    CHECK(name, g_setCalls == setsBeforeFailure);
+    CHECK(name, g_lastTrayTip.find(L"呈现") != std::wstring::npos);
+}
+
+void testResumePresentFailureDoesNotReapplyCursor() {
+    const char* name = "resume-present-failure-does-not-reapply-cursor";
+    AppFixture f;
+    prepareRender(f.app);
+    f.app.renderFrame(1016.0);
+    f.app.togglePause();
+    CHECK(name, f.app.suspended);
+    int setsBeforeResume = g_setCalls;
+    g_presentResult = FALSE;
+
+    f.app.togglePause();
+    CHECK(name, f.app.userPaused);
+    CHECK(name, f.app.suspended);
+    CHECK(name, g_setCalls == setsBeforeResume);
+    CHECK(name, g_lastTrayTip.find(L"呈现") != std::wstring::npos);
+}
+
 void testSelfTestNeverTouchesSystemCursor() {
     const char* name = "self-test-never-touches-system-cursor";
     AppFixture f;
@@ -440,6 +622,12 @@ int main() {
     testGuardDeathIsHandledByUiTimer();
     testGuardExitFailureDoesNotRenewWarning();
     testAliveOrClosingGuardDoesNotDestroyWindow();
+    testResumeHookFailureStaysPausedWithRetry();
+    testSelfTestWindowFailureLogsFailure();
+    testSelfTestFullscreenWindowFailureIsNotSuccess();
+    testFirstPresentFailureDoesNotTakeOverCursor();
+    testRuntimePresentFailureRestoresAndPauses();
+    testResumePresentFailureDoesNotReapplyCursor();
     testSelfTestNeverTouchesSystemCursor();
     testNativeStylePropagatesRestoreFailure();
     if (g_failures) {

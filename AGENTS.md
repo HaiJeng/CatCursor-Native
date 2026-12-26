@@ -2,7 +2,7 @@
 
 ## 项目结构与构建
 
-- 仅支持 Windows 的 C++20 / Win32 程序，无包管理器、CMake、lint/format 配置或 CI。编译本身就是主要的静态检查；`tests/cursor_safety_test.cpp` 是唯一的无框架回归测试，覆盖光标故障、托盘注册、守护退出、呈现失败和自测状态，没有测试过滤参数。
+- 仅支持 Windows 的 C++20 / Win32 程序，无包管理器、CMake 或 lint/format 配置。编译本身就是主要的静态检查；`.github/workflows/build.yml` 在 GitHub Actions 的 `windows-latest` 上运行安全回归、构建和自测并上传 EXE 工件，不自动发布 Release。`tests/cursor_safety_test.cpp` 是唯一的无框架回归测试，覆盖光标故障、托盘注册、守护退出、呈现失败、显示/配置边界和自测状态，没有测试过滤参数。
 - `src/main.cpp` 是唯一编译单元，包含 `src/*.h`：`App` 负责窗口、托盘、鼠标钩子、守护进程和生命周期；`canvas2d.h` 是软件光栅器，`cat_controller.h`/`cat_clips.h` 负责动作状态与动画，`cat_rig.h` 负责猫的绘制，`laser.h` 负责系统光标。新增 `.cpp` 不会被自动编译。
 - 在仓库根目录用 PowerShell 构建：
 

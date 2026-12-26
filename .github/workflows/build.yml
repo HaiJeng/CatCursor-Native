@@ -1,0 +1,54 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Run safety regression tests
+        shell: pwsh
+        run: .\tests\run_cursor_safety_test.ps1
+
+      - name: Build CatCursor.exe
+        shell: pwsh
+        run: .\build.ps1
+
+      - name: Run self-test
+        shell: pwsh
+        run: |
+          Remove-Item .\test.log -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath .\CatCursor.exe -ArgumentList '--self-test' -Wait -PassThru
+          $log = Get-Content .\test.log -Raw
+          Write-Output $log
+          Write-Output "self-test exit=$($p.ExitCode)"
+          if ($p.ExitCode -ne 0 -or $log -notmatch 'status=ok') {
+            exit 1
+          }
+
+      - name: Upload portable executable
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CatCursor-windows-x64
+          path: |
+            CatCursor.exe
+            test.log
+          if-no-files-found: ignore
+          retention-days: 14

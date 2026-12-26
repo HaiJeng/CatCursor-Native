@@ -37,7 +37,10 @@ static UINT g_displayDpi = 192;
 static DWORD g_displayHz = 120;
 static RECT g_displayRect{0, 0, 1920, 1080};
 static int g_displayInfoCalls = 0;
+static bool g_failMonitorInfo = false;
+static HMONITOR g_monitorOverride = nullptr;
 static bool g_failNextWrite = false;
+static bool g_failNextMove = false;
 static std::wstring g_lastTrayTip;
 static void (*g_onMessageBox)() = nullptr;
 
@@ -107,6 +110,15 @@ BOOL WINAPI CatTestWriteFile(HANDLE file, LPCVOID buffer, DWORD bytes, DWORD* wr
     return WriteFile(file, buffer, bytes, written, overlapped);
 }
 
+BOOL WINAPI CatTestMoveFileExW(LPCWSTR existing, LPCWSTR replacement, DWORD flags) {
+    if (g_failNextMove) {
+        g_failNextMove = false;
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return MoveFileExW(existing, replacement, flags);
+}
+
 BOOL WINAPI CatTestDestroyWindow(HWND hwnd) {
     if (hwnd == reinterpret_cast<HWND>(1)) {
         ++g_destroyWindowCalls;
@@ -158,9 +170,18 @@ FARPROC WINAPI CatTestGetProcAddress(HMODULE module, LPCSTR name) {
     return GetProcAddress(module, name);
 }
 
+HMONITOR WINAPI CatTestMonitorFromPoint(POINT pt, DWORD flags) {
+    if (g_fakeDisplay && g_monitorOverride) return g_monitorOverride;
+    return MonitorFromPoint(pt, flags);
+}
+
 BOOL WINAPI CatTestGetMonitorInfoW(HMONITOR mon, LPMONITORINFO info) {
     if (!g_fakeDisplay) return GetMonitorInfoW(mon, info);
     ++g_displayInfoCalls;
+    if (g_failMonitorInfo) {
+        SetLastError(ERROR_GEN_FAILURE);
+        return FALSE;
+    }
     if (info->cbSize != sizeof(MONITORINFO) && info->cbSize != sizeof(MONITORINFOEXW)) return FALSE;
     info->rcMonitor = g_displayRect;
     info->rcWork = g_displayRect;
@@ -195,6 +216,7 @@ HWND WINAPI CatTestCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD s
 #define GetProcAddress CatTestGetProcAddress
 #define LoadLibraryW CatTestLoadLibraryW
 #define EnumDisplaySettingsW CatTestEnumDisplaySettingsW
+#define MonitorFromPoint CatTestMonitorFromPoint
 #define GetMonitorInfoW CatTestGetMonitorInfoW
 #define UpdateLayeredWindow CatTestUpdateLayeredWindow
 #define UnhookWindowsHookEx CatTestUnhookWindowsHookEx
@@ -202,6 +224,7 @@ HWND WINAPI CatTestCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD s
 #define Shell_NotifyIconW CatTestShellNotifyIconW
 #define Sleep CatTestSleep
 #define WriteFile CatTestWriteFile
+#define MoveFileExW CatTestMoveFileExW
 #define DestroyWindow CatTestDestroyWindow
 #define SetSystemCursor CatTestSetSystemCursor
 #define SystemParametersInfoW CatTestSystemParametersInfoW
@@ -215,6 +238,7 @@ HWND WINAPI CatTestCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD s
 #undef SystemParametersInfoW
 #undef SetSystemCursor
 #undef DestroyWindow
+#undef MoveFileExW
 #undef WriteFile
 #undef Sleep
 #undef Shell_NotifyIconW
@@ -223,6 +247,7 @@ HWND WINAPI CatTestCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD s
 #undef CreateWindowExW
 #undef UpdateLayeredWindow
 #undef GetMonitorInfoW
+#undef MonitorFromPoint
 #undef EnumDisplaySettingsW
 #undef LoadLibraryW
 #undef GetProcAddress
@@ -263,7 +288,10 @@ void resetFakes() {
     g_displayHz = 120;
     g_displayRect = RECT{0, 0, 1920, 1080};
     g_displayInfoCalls = 0;
+    g_failMonitorInfo = false;
+    g_monitorOverride = nullptr;
     g_failNextWrite = false;
+    g_failNextMove = false;
     g_lastTrayTip.clear();
     g_onMessageBox = nullptr;
 }
@@ -770,6 +798,25 @@ void testPrefsWriteFailureKeepsOriginalAndWarns() {
     CHECK(name, GetFileAttributesW(backup.tempPath.c_str()) == INVALID_FILE_ATTRIBUTES);
 }
 
+void testPrefsReplaceFailureKeepsOriginalAndWarns() {
+    const char* name = "prefs-replace-failure-keeps-original-and-warns";
+    PrefsFileBackup backup;
+    const std::string original = "orange\n55\n";
+    {
+        std::ofstream out(backup.path, std::ios::trunc);
+        out << original;
+    }
+    AppFixture f;
+    f.app.coat = cat::CatCoat::Black;
+    g_failNextMove = true;
+    f.app.savePrefsWithError();
+    CHECK(name, g_messageBoxCalls == 1);
+    std::ifstream in(backup.path);
+    std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(name, contents == original);
+    CHECK(name, GetFileAttributesW(backup.tempPath.c_str()) == INVALID_FILE_ATTRIBUTES);
+}
+
 void testDisplaySettingsRefreshWithoutMonitorChange() {
     const char* name = "display-settings-refresh-without-monitor-change";
     AppFixture f;
@@ -798,6 +845,43 @@ void testDisplaySettingsRefreshWithoutMonitorChange() {
     uint32_t* bitsBefore = f.app.catWin.bits();
     f.app.checkFullscreen();
     CHECK(name, f.app.catWin.bits() == bitsBefore); // 设置未变时不重建 DIB。
+    g_fakeDisplay = false;
+}
+
+void testDisplaySwitchAndMonitorInfoFailure() {
+    const char* name = "display-switch-and-monitor-info-failure";
+    AppFixture f;
+    g_fakeDisplay = true;
+    g_monitorOverride = reinterpret_cast<HMONITOR>(101);
+    f.app.updateMonitorFor(POINT{100, 100});
+    int firstWidth = f.app.catWin.width();
+    CHECK(name, firstWidth == 480);
+
+    g_monitorOverride = reinterpret_cast<HMONITOR>(202);
+    g_displayRect = RECT{-2560, 0, 0, 1440};
+    g_displayDpi = 120;
+    g_displayHz = 144;
+    f.app.updateMonitorFor(POINT{100, 100});
+    CHECK(name, f.app.curMon == reinterpret_cast<HMONITOR>(202));
+    CHECK(name, f.app.monRect.left == -2560);
+    CHECK(name, f.app.viewW == 2048.0);
+    CHECK(name, f.app.viewH == 1152.0);
+    CHECK(name, f.app.dpiScale == 1.25);
+    CHECK(name, f.app.monHz == 144);
+    CHECK(name, f.app.catWin.width() == 300);
+    CHECK(name, f.app.catWin.height() == 300);
+
+    g_failMonitorInfo = true;
+    f.app.updateMonitorFor(POINT{100, 100}, true);
+    CHECK(name, f.app.monRect.right == GetSystemMetrics(SM_CXSCREEN));
+    CHECK(name, f.app.monRect.bottom == GetSystemMetrics(SM_CYSCREEN));
+    CHECK(name, f.app.monHz == 60);
+    CHECK(name, f.app.dpiScale == 1.25);
+
+    g_failMonitorInfo = false;
+    f.app.updateMonitorFor(POINT{100, 100}, true);
+    CHECK(name, f.app.monRect.left == -2560);
+    CHECK(name, f.app.monHz == 144);
     g_fakeDisplay = false;
 }
 
@@ -830,9 +914,11 @@ void testNativeStylePropagatesRestoreFailure() {
 int main() {
     // 首次解析 shcore 时安装 DPI 替身；之后该替身会转发到真实实现。
     testDisplaySettingsRefreshWithoutMonitorChange();
+    testDisplaySwitchAndMonitorInfoFailure();
     testPrefsSaveLoadAndLegacyFormat();
     testPrefsFailureKeepsOriginalAndWarns();
     testPrefsWriteFailureKeepsOriginalAndWarns();
+    testPrefsReplaceFailureKeepsOriginalAndWarns();
     testPartialFailureRestoresAndLatches();
     testRestoreFailureKeepsGuardEventAndWarns();
     testPauseRestoreFailureWarnsAndKeepsGuardEvent();

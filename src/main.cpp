@@ -801,19 +801,27 @@ struct App {
         sharedScratch.shrinkTo(physCat, physCat);
     }
 
-    void updateMonitorFor(POINT pt) {
+    void updateMonitorFor(POINT pt, bool force = false) {
         HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        if (mon == curMon && curMon != nullptr) return;
-        curMon = mon;
+        if (mon == curMon && !force) return;
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
+        RECT newRect{};
         if (GetMonitorInfoW(mon, &mi)) {
-            monRect = mi.rcMonitor;
+            newRect = mi.rcMonitor;
         } else {
-            monRect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+            newRect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
         }
-        dpiScale = getMonitorDpiScale(mon);
-        monHz = getMonitorRefreshHz(mon);
+        double newDpi = getMonitorDpiScale(mon);
+        int newHz = getMonitorRefreshHz(mon);
+        bool changed = mon != curMon || newDpi != dpiScale || newHz != monHz ||
+            newRect.left != monRect.left || newRect.top != monRect.top ||
+            newRect.right != monRect.right || newRect.bottom != monRect.bottom;
+        curMon = mon;
+        if (!changed) return;
+        monRect = newRect;
+        dpiScale = newDpi;
+        monHz = newHz;
         viewW = static_cast<double>(monRect.right - monRect.left) / dpiScale;
         viewH = static_cast<double>(monRect.bottom - monRect.top) / dpiScale;
         updateSpriteSizes();
@@ -1123,6 +1131,8 @@ struct App {
 
     void checkFullscreen() {
         if (selfTest || closing) return;
+        POINT pt{};
+        if (GetCursorPos(&pt)) updateMonitorFor(pt, true);
         bool fs = autoPauseFullscreen ? isFullscreenOrGameActive() : false;
         if (fs != autoPaused) {
             autoPaused = fs;

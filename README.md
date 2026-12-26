@@ -1,5 +1,7 @@
 # 猫猫光标 · CatCursor Native（极低占用 Windows 桌面宠物 / 原生光标版）
 
+[![build](https://github.com/HaiJeng/CatCursor-Native/actions/workflows/build.yml/badge.svg)](https://github.com/HaiJeng/CatCursor-Native/actions/workflows/build.yml)
+
 > Native C++20 Win32 desktop pet & animated cat cursor with CPU rendering — zero .NET, zero WebView2, single portable executable.
 
 一款极低占用的 **Windows 桌宠 / 猫猫光标（桌面宠物）**原生软件。参考开源项目 [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor)（MIT License），使用 **纯原生 C++20 + Win32 API + 自研解析抗锯齿 2D 矢量光栅化引擎** 完全重写，**彻底移除了原版的 .NET 8 运行时、WPF 和 WebView2 (Chromium)  浏览器内核**。 
@@ -63,9 +65,11 @@
 
 ---
 
-## 本地重新构建与验证
+## 下载构建产物与本地验证
 
-构建脚本将编译中间文件及 `TEMP`/`TMP` 定向到项目目录下的 `build\`：
+推送到 `main`、提交 PR 或手动运行 GitHub Actions 的 **build** 工作流后，可在对应运行页面的 **Artifacts** 下载 `CatCursor-windows-x64`。其中包含构建的 `CatCursor.exe` 和自测日志；工件保留 14 天，不等同于正式 Release，也没有代码签名。
+
+本地构建脚本将编译中间文件及 `TEMP`/`TMP` 定向到项目目录下的 `build\`：
 
 ```powershell
 # 编译单文件原生版 CatCursor.exe（需要 Visual Studio MSVC 工具链）

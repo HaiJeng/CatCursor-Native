@@ -40,6 +40,7 @@ constexpr UINT IDI_APPICON = 101;
 constexpr UINT WM_APP_TRAY  = WM_APP + 1;
 constexpr UINT WM_APP_MOUSE = WM_APP + 2;
 constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
+constexpr UINT WM_APP_CURSOR_ERROR = WM_APP + 4;
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
@@ -131,6 +132,12 @@ bool setAutoStart(bool enable) {
 
 std::wstring activeEventName(DWORD pid) {
     return L"Local\\CatCursor.Active." + std::to_wstring(pid);
+}
+
+void showCursorRestoreError(HWND hwnd) {
+    MessageBoxW(hwnd,
+        L"系统指针恢复失败。请立即运行程序目录中的“恢复系统指针.bat”，或按 Win+R 输入 main.cpl 重新应用鼠标方案。程序已停止继续替换指针，仍可从托盘退出。",
+        L"猫猫光标 · 指针恢复失败", MB_OK | MB_ICONERROR);
 }
 
 // Dynamic Per-Monitor DPI lookup without linking shcore.lib statically
@@ -496,6 +503,7 @@ struct App {
     bool suspended = false;
     bool closing = false;
     bool drawn = false;
+    bool cursorFaulted = false;
     bool selfTest = false;
 
     // Monitor state
@@ -580,23 +588,36 @@ struct App {
           << (autoPauseFullscreen ? 1 : 0) << "\n";
     }
 
-    void restoreCursor() {
+    bool restoreCursor() {
         if (activeEvent && WaitForSingleObject(activeEvent, 0) == WAIT_OBJECT_0) {
-            if (cat::LaserCursor::restore()) {
-                ResetEvent(activeEvent);
-            }
+            if (!cat::LaserCursor::restore()) return false;
+            ResetEvent(activeEvent);
         }
+        return true;
+    }
+
+    void restoreCursorForExit() {
+        if (restoreCursor()) return;
+        // 守护进程仍存活时会在主进程退出后恢复；它已退出则必须在关闭前提示。
+        if (guardProc && WaitForSingleObject(guardProc, 0) != WAIT_OBJECT_0) return;
+        showCursorRestoreError(nullptr); // 主窗口可能已经销毁，不能用旧 HWND 作 owner。
     }
 
     bool applyCursor(bool hidden) {
         if (selfTest) return true;
+        if (cursorFaulted) return false;
         if (cursorStyle == cat::CursorStyle::SystemNative) {
+            if (restoreCursor()) return true;
+        } else {
+            if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
+            SetEvent(activeEvent);
+            if (cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy)) return true;
             restoreCursor();
-            return true;
         }
-        if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
-        SetEvent(activeEvent);
-        return cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy);
+
+        cursorFaulted = true;
+        if (msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+        return false;
     }
 
     bool isWandSettling() const {
@@ -1006,7 +1027,9 @@ struct App {
         bool wantSuspend = userPaused || (autoPauseFullscreen && autoPaused);
         if (wantSuspend == suspended) {
             if (suspended) {
-                updateTrayTip(userPaused ? L"猫猫光标 · 已暂停" : L"猫猫光标 · 全屏自动静默中");
+                updateTrayTip(userPaused
+                    ? (cursorFaulted ? L"猫猫光标 · 光标操作失败，双击托盘重试" : L"猫猫光标 · 已暂停")
+                    : L"猫猫光标 · 全屏自动静默中");
             }
             return;
         }
@@ -1022,11 +1045,25 @@ struct App {
         if (suspended) {
             if (waitTimer) CancelWaitableTimer(waitTimer);
             uninstallMouseHook();
-            restoreCursor();
+            if (!restoreCursor()) {
+                bool shouldNotify = !cursorFaulted;
+                cursorFaulted = true;
+                if (shouldNotify && msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+            }
             ctrl.reset();
             catWin.hide(false);
-            updateTrayTip(userPaused ? L"猫猫光标 · 已暂停" : L"猫猫光标 · 全屏自动静默中");
+            updateTrayTip(userPaused
+                ? (cursorFaulted ? L"猫猫光标 · 光标操作失败，双击托盘重试" : L"猫猫光标 · 已暂停")
+                : L"猫猫光标 · 全屏自动静默中");
         } else {
+            if (cursorFaulted && !restoreCursor()) {
+                suspended = true;
+                userPaused = true;
+                if (msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+                updateTrayTip(L"猫猫光标 · 指针仍未恢复，请按提示操作");
+                return;
+            }
+            cursorFaulted = false;
             installMouseHook();
             POINT pt{};
             GetCursorPos(&pt);
@@ -1131,6 +1168,15 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 DestroyWindow(hwnd);
             }
             return 0;
+        case WM_APP_CURSOR_ERROR:
+            if (g_app && !g_app->closing) {
+                g_app->userPaused = true;
+                g_app->syncActiveState();
+                bool needsManualRestore = g_app->activeEvent &&
+                    WaitForSingleObject(g_app->activeEvent, 0) == WAIT_OBJECT_0;
+                if (needsManualRestore) showCursorRestoreError(hwnd);
+            }
+            return 0;
         case WM_TIMER:
             if (g_app && wp == IDT_FULLSCREEN_CHECK) {
                 g_app->checkFullscreen();
@@ -1157,7 +1203,10 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDM_CUR_NATIVE:
                         g_app->cursorStyle = cat::CursorStyle::SystemNative;
                         g_app->savePrefs();
-                        g_app->restoreCursor();
+                        if (!g_app->restoreCursor()) {
+                            g_app->cursorFaulted = true;
+                            PostMessageW(hwnd, WM_APP_CURSOR_ERROR, 0, 0);
+                        }
                         break;
                     case IDM_AUTO_FS:
                         g_app->autoPauseFullscreen = !g_app->autoPauseFullscreen;
@@ -1729,7 +1778,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
     if (app.waitTimer) { CancelWaitableTimer(app.waitTimer); CloseHandle(app.waitTimer); }
     app.uninstallMouseHook();
-    app.restoreCursor();
+    app.restoreCursorForExit();
     cat::LaserCursor::cleanupCache();
     app.removeTrayIcon();
     app.yarnWin.destroy();

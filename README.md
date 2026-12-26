@@ -69,6 +69,9 @@
 # 编译单文件原生版 CatCursor.exe（需要 Visual Studio MSVC 工具链）
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
+# 运行光标故障回滚回归测试（使用 Win32 调用替身，不修改真实指针）
+powershell -ExecutionPolicy Bypass -File .\tests\run_cursor_safety_test.ps1
+
 # 运行自测（验证透明层像素、鼠标穿透与各动作状态，输出到本目录 test.log）
 .\CatCursor.exe --self-test
 

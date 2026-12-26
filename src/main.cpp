@@ -541,6 +541,7 @@ struct App {
     double fpsWorstMs = 0.0;
     double lastTopmostMs = 0.0;
     int lastTargetHz_ = 60;
+    cat::RenderPerf* perf = nullptr;
 
     // Tray
     NOTIFYICONDATAW nid{};
@@ -986,8 +987,10 @@ struct App {
         double dt = std::clamp((now - lastTickMs) / 1000.0, 0.001, 0.05);
         lastTickMs = now;
 
+        cat::RenderPerfScope controllerPerf(perf, cat::PerfStage::Controller);
         ctrl->setScale(sizeVal / 100.0);
         const auto& p = ctrl->update(dt, now);
+        controllerPerf.finish();
         updateWandBend(p.hotX, p.hotY, dt, now);
 
         // Compute subpixel-exact physical top-left of the size-adaptive DIP cat window
@@ -1012,10 +1015,18 @@ struct App {
         opts.coat = coat;
         opts.hasView = true;
         opts.view[0] = 0.0; opts.view[1] = 0.0; opts.view[2] = viewW; opts.view[3] = viewH;
-        rig.draw(ctx, p.pose, opts);
+        {
+            cat::RenderPerfScope scope(perf, cat::PerfStage::Rig);
+            rig.draw(ctx, p.pose, opts, perf);
+        }
         ctx.restore();
 
-        if (!catWin.present(physX, physY, 255)) {
+        bool presented = false;
+        {
+            cat::RenderPerfScope scope(perf, cat::PerfStage::Present);
+            presented = catWin.present(physX, physY, 255);
+        }
+        if (!presented) {
             if (drawn && !selfTest) {
                 userPaused = true;
                 syncActiveState();
@@ -1059,10 +1070,14 @@ struct App {
                 yctx.save();
                 yctx.scale(dpiScale, dpiScale);
                 yctx.translate(-yDipX, -yDipY);
-                yarn.draw(yctx);
+                {
+                    cat::RenderPerfScope scope(perf, cat::PerfStage::Yarn);
+                    yarn.draw(yctx);
+                }
                 yctx.restore();
 
                 double op = yarnHeld ? 1.0 : std::clamp((900.0 - (now - yarnReleasedMs)) / 500.0, 0.0, 1.0);
+                cat::RenderPerfScope scope(perf, cat::PerfStage::Present);
                 yarnWin.present(yPhysX, yPhysY, static_cast<uint8_t>(std::lround(op * 255.0)));
             }
         }
@@ -1164,13 +1179,17 @@ struct App {
         }
     }
 
+    static int targetHzForTier(int tier, int cap, int monitorHz) {
+        int activeHz = (cap > 0) ? cap : std::clamp(monitorHz, 60, 165);
+        if (tier == 2) return (cap > 0) ? std::min(30, activeHz) : std::min(15, activeHz);
+        if (tier == 1) return std::min(60, activeHz);
+        return activeHz;
+    }
+
     void armNextTimer(double now) {
         if (!waitTimer || suspended || closing) return;
         int tier = (ctrl && !yarnActive && !isWandSettling() && (now - lastMoveMs > 350.0)) ? ctrl->motionTier() : 0;
-        int activeHz = (fpsCap > 0) ? fpsCap : std::clamp(monHz, 60, 165);
-        int targetHz = (tier == 2) ? std::min(30, activeHz)
-                     : (tier == 1) ? std::min(60, activeHz)
-                                   : activeHz;
+        int targetHz = targetHzForTier(tier, fpsCap, monHz);
         lastTargetHz_ = targetHz;
         LARGE_INTEGER due{};
         due.QuadPart = -static_cast<LONGLONG>(10000000.0 / targetHz);
@@ -1595,7 +1614,7 @@ int runSelfTest(HINSTANCE hInst) {
     return passed ? 0 : 3;
 }
 
-int runBench(HINSTANCE hInst, int seconds, int fpsCap) {
+int runBench(HINSTANCE hInst, int seconds, int fpsCap, bool profile) {
     App app;
     app.hInst = hInst;
     app.selfTest = true;
@@ -1628,6 +1647,8 @@ int runBench(HINSTANCE hInst, int seconds, int fpsCap) {
     double cur = start;
     double previousFrame = start;
     app.lastMoveMs = start;
+    cat::RenderPerf perf;
+    if (profile) perf.reset(static_cast<size_t>(seconds) * 170);
     app.armNextTimer(start);
 
     app.coat = cat::CatCoat::Orange; // worst-case coat (with tabby stripes + clip!)
@@ -1650,6 +1671,7 @@ int runBench(HINSTANCE hInst, int seconds, int fpsCap) {
         } else if (frames == 180) {
             app.releaseYarn(cur);
         }
+        if (profile && frames == 60) app.perf = &perf;
         app.armNextTimer(cur);
         app.renderFrame(cur);
         renderTimes.push_back(nowMs() - cur);
@@ -1689,7 +1711,21 @@ int runBench(HINSTANCE hInst, int seconds, int fpsCap) {
         << " private_kb=" << (pmc.PrivateUsage / 1024)
         << " working_set_kb=" << (pmc.WorkingSetSize / 1024)
         << " peak_ws_kb=" << (pmc.PeakWorkingSetSize / 1024)
+#ifdef CAT_PROFILE_ALLOCS
+        << " coverage_cells=" << cat::profileCoverageCells
+        << " clip_cells=" << cat::profileClipCells
+#endif
         << "\n";
+    constexpr const char* stageNames[] = {
+        "controller", "rig", "solve", "sdf", "contours", "raster", "coat", "face", "shadow", "fx", "rim", "clip", "yarn", "present"
+    };
+    for (size_t i = 0; profile && i < static_cast<size_t>(cat::PerfStage::Count); ++i) {
+        auto s = perf.summary(static_cast<cat::PerfStage>(i));
+        if (!s.calls) continue;
+        log << "stage=" << stageNames[i] << " calls=" << s.calls
+            << " allocations=" << s.allocations
+            << " avg_ms=" << s.avgMs << " p95_ms=" << s.p95Ms << " max_ms=" << s.maxMs << "\n";
+    }
     return 0;
 }
 
@@ -1729,8 +1765,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         int sec = (argc >= 3) ? std::max(1, _wtoi(argv[2])) : 4;
         int fps = (argc >= 4) ? _wtoi(argv[3]) : 0;
         if (fps != 30 && fps != 60) fps = 0;
+        bool profile = argc >= 5 && wcscmp(argv[4], L"--profile") == 0;
         freeArgs();
-        return runBench(hInst, sec, fps);
+        return runBench(hInst, sec, fps, profile);
     }
     freeArgs();
 

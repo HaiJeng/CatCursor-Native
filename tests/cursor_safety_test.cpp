@@ -817,6 +817,146 @@ void testPrefsReplaceFailureKeepsOriginalAndWarns() {
     CHECK(name, GetFileAttributesW(backup.tempPath.c_str()) == INVALID_FILE_ATTRIBUTES);
 }
 
+void testWandBendCoalescesCursorSwaps() {
+    const char* name = "wand-bend-coalesces-cursor-swaps";
+    AppFixture f;
+    f.app.cursorStyle = cat::CursorStyle::CatnipWand;
+    f.app.wandInited = false;
+    double t = 1000.0;
+
+    f.app.updateWandBend(100.0, 100.0, 0.016, t);
+    CHECK(name, g_setCalls == 0); // 初始化只记录位置，不替换光标。
+
+    for (int i = 0; i < 5; ++i) {
+        t += 10.0;
+        f.app.updateWandBend(600.0, 100.0, 0.016, t);
+    }
+    int duringMotion = g_setCalls;
+    CHECK(name, duringMotion > 0);
+
+    for (int i = 0; i < 2; ++i) {
+        t += 1.0;
+        f.app.updateWandBend(600.0, 100.0, 0.016, t);
+    }
+    CHECK(name, g_setCalls == duringMotion); // 24 ms 内的重复弯曲不重复替换。
+
+    for (int i = 0; i < 80; ++i) {
+        t += 5.0;
+        f.app.updateWandBend(600.0, 100.0, 0.016, t);
+    }
+    int settled = g_setCalls;
+    for (int i = 0; i < 20; ++i) {
+        t += 5.0;
+        f.app.updateWandBend(600.0, 100.0, 0.016, t);
+    }
+    CHECK(name, g_setCalls == settled); // 静止后量化状态不再触发替换。
+
+    for (int i = 0; i < 5; ++i) {
+        t += 10.0;
+        f.app.updateWandBend(100.0, 600.0, 0.016, t);
+    }
+    CHECK(name, g_setCalls > settled); // 明显移动仍会更新。
+}
+
+void testSleepRefreshRateSelection() {
+    const char* name = "sleep-refresh-rate-selection";
+    CHECK(name, App::targetHzForTier(2, 0, 120) == 15);
+    CHECK(name, App::targetHzForTier(2, 0, 60) == 15);
+    CHECK(name, App::targetHzForTier(1, 0, 120) == 60);
+    CHECK(name, App::targetHzForTier(0, 0, 120) == 120);
+    CHECK(name, App::targetHzForTier(0, 0, 50) == 60);
+    CHECK(name, App::targetHzForTier(2, 30, 120) == 30);
+    CHECK(name, App::targetHzForTier(2, 60, 120) == 30);
+}
+
+void testCanvasBoundsAndClipPixels() {
+    const char* name = "canvas-bounds-and-clip-pixels";
+    cat::RasterScratch scratch;
+    cat::Canvas2D canvas;
+    canvas.setScratch(&scratch);
+    canvas.resize(71, 53);
+    const uint64_t expected[3] = {
+        15399453926286480250ull, 4850644059170152258ull, 15292610034711178036ull
+    };
+
+    for (int frame = 0; frame < 3; ++frame) {
+        canvas.clear();
+        canvas.resetState();
+        canvas.save();
+        canvas.translate(frame * 3.0 - 4.0, frame * 2.0 - 2.0);
+        canvas.scale(1.0, 1.0);
+        canvas.setFillStyle(cat::RGBA::fromHex(0xE9B53A, 170));
+        canvas.beginPath();
+        canvas.moveTo(-12.0f, 7.0f);
+        canvas.lineTo(34.0f, 5.0f);
+        canvas.lineTo(31.0f, 29.0f);
+        canvas.lineTo(-8.0f, 25.0f);
+        canvas.closePath();
+        canvas.moveTo(22.0f, 11.0f);
+        canvas.lineTo(61.0f, 14.0f);
+        canvas.lineTo(57.0f, 35.0f);
+        canvas.lineTo(25.0f, 31.0f);
+        canvas.closePath();
+        canvas.fill();
+
+        canvas.beginPath();
+        canvas.moveTo(4.0f, 3.0f);
+        canvas.lineTo(67.0f, 4.0f);
+        canvas.lineTo(64.0f, 43.0f);
+        canvas.lineTo(7.0f, 40.0f);
+        canvas.closePath();
+        canvas.save();
+        canvas.clip();
+        canvas.setFillStyle(cat::RGBA::fromHex(0x3366CC, 150));
+        canvas.beginPath();
+        canvas.moveTo(45.0f, -8.0f);
+        canvas.lineTo(82.0f, 20.0f);
+        canvas.lineTo(39.0f, 51.0f);
+        canvas.closePath();
+        canvas.fill();
+        canvas.restore();
+
+        canvas.setStrokeStyle(cat::RGBA::fromHex(0x222222, 220));
+        canvas.setLineWidth(0.6);
+        canvas.beginPath();
+        canvas.moveTo(-6.0f, 47.0f);
+        canvas.lineTo(76.0f, 12.0f);
+        canvas.stroke();
+        canvas.restore();
+
+        uint64_t hash = 1469598103934665603ull;
+        for (int i = 0; i < 71 * 53; ++i) {
+            hash ^= canvas.pixels()[i];
+            hash *= 1099511628211ull;
+        }
+        if (hash != expected[frame]) {
+            std::cerr << name << " frame=" << frame << " hash=" << hash << "\n";
+        }
+        CHECK(name, hash == expected[frame]);
+    }
+}
+
+void testRenderPerfFrameAggregation() {
+    const char* name = "render-perf-frame-aggregation";
+    cat::RenderPerf perf;
+    perf.reset(3);
+    perf.beginFrame();
+    perf.add(cat::PerfStage::Rig, 1.0);
+    perf.add(cat::PerfStage::Rig, 2.0);
+    perf.endFrame();
+    perf.beginFrame();
+    perf.add(cat::PerfStage::Rig, 4.0);
+    perf.endFrame();
+    perf.beginFrame();
+    perf.add(cat::PerfStage::Rig, 8.0);
+    perf.endFrame();
+    auto stats = perf.summary(cat::PerfStage::Rig);
+    CHECK(name, stats.calls == 4);
+    CHECK(name, stats.avgMs == 3.75);
+    CHECK(name, stats.p95Ms == 8.0);
+    CHECK(name, stats.maxMs == 8.0);
+}
+
 void testDisplaySettingsRefreshWithoutMonitorChange() {
     const char* name = "display-settings-refresh-without-monitor-change";
     AppFixture f;
@@ -913,6 +1053,10 @@ void testNativeStylePropagatesRestoreFailure() {
 
 int main() {
     // 首次解析 shcore 时安装 DPI 替身；之后该替身会转发到真实实现。
+    testWandBendCoalescesCursorSwaps();
+    testSleepRefreshRateSelection();
+    testCanvasBoundsAndClipPixels();
+    testRenderPerfFrameAggregation();
     testDisplaySettingsRefreshWithoutMonitorChange();
     testDisplaySwitchAndMonitorInfoFailure();
     testPrefsSaveLoadAndLegacyFormat();

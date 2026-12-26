@@ -1,3 +1,4 @@
+param([switch]$ProfileAllocations)
 $ErrorActionPreference = "Stop"
 $projDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $buildDir = Join-Path $projDir "build"
@@ -20,7 +21,7 @@ call "$vcvars" >nul
 if errorlevel 1 exit /b 1
 rc.exe /nologo /fo "$buildDir\resource.res" "$projDir\src\resource.rc"
 if errorlevel 1 exit /b 1
-cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNDEBUG ^
+cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNDEBUG $(if ($ProfileAllocations) { '/DCAT_PROFILE_ALLOCS' }) ^
   /Fo"$buildDir\main.obj" /Fe"$projDir\CatCursor.exe" ^
   "$projDir\src\main.cpp" "$buildDir\resource.res" ^
   /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF /MANIFEST:NO

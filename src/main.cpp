@@ -39,7 +39,6 @@ namespace {
 constexpr UINT IDI_APPICON = 101;
 constexpr UINT WM_APP_TRAY  = WM_APP + 1;
 constexpr UINT WM_APP_MOUSE = WM_APP + 2;
-constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT WM_APP_CURSOR_ERROR = WM_APP + 4;
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
@@ -479,7 +478,6 @@ struct App {
     HHOOK mouseHook = nullptr;
     HANDLE activeEvent = nullptr;
     HANDLE guardProc = nullptr;
-    HANDLE guardWaitThread = nullptr;
     HANDLE waitTimer = nullptr;
     UINT taskbarCreatedMsg = 0;
 
@@ -504,6 +502,7 @@ struct App {
     bool closing = false;
     bool drawn = false;
     bool cursorFaulted = false;
+    bool exitWarningShown = false;
     bool selfTest = false;
 
     // Monitor state
@@ -597,9 +596,11 @@ struct App {
     }
 
     void restoreCursorForExit() {
-        if (restoreCursor()) return;
+        closing = true; // 模态提示期间停止定时器和鼠标钩子的重入。
+        if (restoreCursor() || exitWarningShown) return;
         // 守护进程仍存活时会在主进程退出后恢复；它已退出则必须在关闭前提示。
         if (guardProc && WaitForSingleObject(guardProc, 0) != WAIT_OBJECT_0) return;
+        exitWarningShown = true;
         showCursorRestoreError(nullptr); // 主窗口可能已经销毁，不能用旧 HWND 作 owner。
     }
 
@@ -699,17 +700,40 @@ struct App {
     }
 
     void addTrayIcon() {
+        HICON loadedIcon = nid.hIcon;
         nid = {};
         nid.cbSize = sizeof(nid);
         nid.hWnd = msgHwnd;
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
-        nid.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
-                                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+        nid.hIcon = loadedIcon ? loadedIcon : static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
         if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         wcsncpy_s(nid.szTip, L"猫猫光标", _TRUNCATE);
         trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+    }
+
+    bool addTrayIconWithRetry() {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt > 0) Sleep(500);
+            addTrayIcon();
+            if (trayAdded) return true;
+        }
+        return false;
+    }
+
+    void handleTrayUnavailable() {
+        if (closing) return;
+        closing = true;
+        bool restored = restoreCursor();
+        MessageBoxW(msgHwnd,
+            restored
+                ? L"系统托盘图标创建失败，程序将退出。请重启程序；若问题持续，请检查资源管理器或系统托盘设置。"
+                : L"系统托盘不可用，且系统指针恢复失败。请立即运行程序目录中的“恢复系统指针.bat”，或按 Win+R 输入 main.cpl 重新应用鼠标方案。",
+            L"猫猫光标 · 无法显示托盘图标", MB_OK | MB_ICONERROR);
+        DestroyWindow(msgHwnd);
     }
 
     void removeTrayIcon() {
@@ -1130,17 +1154,6 @@ void App::uninstallMouseHook() {
     }
 }
 
-DWORD WINAPI guardWatcherProc(LPVOID param) {
-    auto* app = static_cast<App*>(param);
-    if (app && app->guardProc) {
-        WaitForSingleObject(app->guardProc, INFINITE);
-        if (!app->closing && app->msgHwnd) {
-            PostMessageW(app->msgHwnd, WM_APP_GUARD_DEAD, 0, 0);
-        }
-    }
-    return 0;
-}
-
 LRESULT CALLBACK spriteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -1149,7 +1162,7 @@ LRESULT CALLBACK spriteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_app && msg == g_app->taskbarCreatedMsg && msg != 0) {
-        g_app->addTrayIcon();
+        if (!g_app->addTrayIconWithRetry()) g_app->handleTrayUnavailable();
         return 0;
     }
     switch (msg) {
@@ -1162,12 +1175,6 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_MOUSE:
             if (g_app) g_app->handleMouseEvents(nowMs());
             return 0;
-        case WM_APP_GUARD_DEAD:
-            if (g_app && !g_app->closing) {
-                g_app->restoreCursor();
-                DestroyWindow(hwnd);
-            }
-            return 0;
         case WM_APP_CURSOR_ERROR:
             if (g_app && !g_app->closing) {
                 g_app->userPaused = true;
@@ -1179,6 +1186,12 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_TIMER:
             if (g_app && wp == IDT_FULLSCREEN_CHECK) {
+                if (!g_app->closing && g_app->guardProc &&
+                    WaitForSingleObject(g_app->guardProc, 0) == WAIT_OBJECT_0) {
+                    g_app->restoreCursorForExit();
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
                 g_app->checkFullscreen();
             }
             return 0;
@@ -1701,11 +1714,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
             return 1;
         }
         CloseHandle(hReady);
-        app.guardWaitThread = CreateThread(nullptr, 0, guardWatcherProc, &app, 0, nullptr);
     }
 
-    app.addTrayIcon();
-    SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
+    if (!app.addTrayIconWithRetry()) app.handleTrayUnavailable();
+    if (!app.closing) SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
 
     // High-resolution waitable timer (Windows 10 1803+ / Windows 11)
     app.waitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -1715,7 +1727,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     // Check if already in fullscreen/game at startup before hooking/replacing cursor
     app.autoPaused = app.autoPauseFullscreen ? isFullscreenOrGameActive() : false;
-    if (app.autoPaused) {
+    if (app.closing) {
+        // 托盘不可用时不再安装钩子或替换指针。
+    } else if (app.autoPaused) {
         app.suspended = true;
         app.updateTrayTip(L"猫猫光标 · 全屏自动静默中");
     } else {
@@ -1783,7 +1797,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.removeTrayIcon();
     app.yarnWin.destroy();
     app.catWin.destroy();
-    if (app.guardWaitThread) { CloseHandle(app.guardWaitThread); }
     if (app.guardProc) { CloseHandle(app.guardProc); }
     if (app.activeEvent) { CloseHandle(app.activeEvent); }
     CloseHandle(mutex);

@@ -983,7 +983,14 @@ struct App {
         rig.draw(ctx, p.pose, opts);
         ctx.restore();
 
-        catWin.present(physX, physY, 255);
+        if (!catWin.present(physX, physY, 255)) {
+            if (drawn && !selfTest) {
+                userPaused = true;
+                syncActiveState();
+                updateTrayTip(L"画面呈现失败，已暂停；双击托盘重试");
+            }
+            return;
+        }
 
         // Yarn ball window (only allocated & shown while dragging or fading out)
         if (yarnActive) {
@@ -1087,13 +1094,19 @@ struct App {
                 updateTrayTip(L"猫猫光标 · 指针仍未恢复，请按提示操作");
                 return;
             }
+            if (!installMouseHook()) {
+                suspended = true;
+                userPaused = true;
+                updateTrayTip(L"鼠标钩子安装失败，已暂停；双击托盘重试");
+                return;
+            }
             cursorFaulted = false;
-            installMouseHook();
             POINT pt{};
             GetCursorPos(&pt);
             double now = nowMs();
             pollPointer(pt, now);
             renderFrame(now);
+            if (suspended) return; // 呈现失败可能在 renderFrame 内重新暂停。
             if (drawn && (!activeEvent || WaitForSingleObject(activeEvent, 0) != WAIT_OBJECT_0)) {
                 applyCursor(false);
             }
@@ -1414,6 +1427,8 @@ int runSelfTest(HINSTANCE hInst) {
     RegisterClassW(&sc);
 
     if (!app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName)) {
+        std::ofstream log(getExeDir() + L"\\test.log", std::ios::trunc);
+        log << "status=fail reason=sprite-window-create\n";
         return 1;
     }
 
@@ -1505,6 +1520,8 @@ int runSelfTest(HINSTANCE hInst) {
             ShowWindow(hSmall, SW_SHOWNOACTIVATE);
             if (isWindowFullscreen(hSmall)) fsTestOk = false;
             DestroyWindow(hSmall);
+        } else {
+            fsTestOk = false;
         }
         HWND hFull = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED, fc.lpszClassName, L"",
             WS_POPUP, m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, hInst, nullptr);
@@ -1513,14 +1530,17 @@ int runSelfTest(HINSTANCE hInst) {
             ShowWindow(hFull, SW_SHOWNOACTIVATE);
             if (!isWindowFullscreen(hFull)) fsTestOk = false;
             DestroyWindow(hFull);
+        } else {
+            fsTestOk = false;
         }
     }
 
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
+    bool passed = app.drawn && visible >= 100 && clickThrough && sleepTier == 2 && fsTestOk;
     std::ofstream log(getExeDir() + L"\\test.log", std::ios::trunc);
-    log << "status=ok"
+    log << (passed ? "status=ok" : "status=fail")
         << " sprite=" << app.catWin.width() << "x" << app.catWin.height()
         << " dpi=" << app.dpiScale
         << " visible_pixels=" << visible
@@ -1533,8 +1553,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " working_set_kb=" << (pmc.WorkingSetSize / 1024)
         << "\n";
 
-    if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk) return 3;
-    return 0;
+    return passed ? 0 : 3;
 }
 
 int runBench(HINSTANCE hInst, int seconds) {

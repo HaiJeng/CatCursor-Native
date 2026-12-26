@@ -33,7 +33,7 @@ $p.ExitCode
 - 这是 `/SUBSYSTEM:WINDOWS` 程序；需要可靠退出码时用 `Start-Process -Wait -PassThru`，不要依赖直接调用后的 `$LASTEXITCODE`。
 - 必须同时确认退出码为 `0`、新 `test.log` 包含 `status=ok`；早期失败可能不写日志，所以先删除旧日志。`gdi_delta` 和 `user_delta` 只记录、不会导致自测失败；非零单次值不等于泄漏，应观察重复运行后是否持续增长。
 - 不要用正常启动 GUI 代替冒烟测试：它是单实例程序，会安装全局鼠标钩子、启动 `--guard <pid>` 子进程并替换当前会话的系统光标。恢复入口是 `.\CatCursor.exe --restore`（内部调用 `SPI_SETCURSORS`）。
-- `.\CatCursor.exe --bench 4 [0|30|60]` 使用真实等待定时器并输出根目录 `bench.log`，包含渲染耗时和实际帧间隔；没有通过阈值，数字需结合机器环境人工比较。它不是正常交互模式或静止降频的完整测量。
+- `.\CatCursor.exe --bench 4 [0|30|60]` 使用真实等待定时器并输出根目录 `bench.log`，包含渲染耗时和实际帧间隔；没有通过阈值，数字需结合机器环境人工比较。追加 `--profile` 才有分段耗时，`.\build.ps1 -ProfileAllocations` 生成的仅分析构建才统计阶段堆分配；两者都有额外开销，不能与普通基准直接对比。它不是正常交互模式或静止降频的完整测量。
 - 改外观后可生成图片人工检查：`--render-samples <目录>` 只生成固定的 15 张动作/姿态/毛色样本，未覆盖的动作需另行检查；`--render-cursors <PNG路径>` 生成光标弯曲矩阵，并写 `build\wand_bbox.txt`，其中 `CLIPPED!` 表示光标可能被裁切。后者要求 `build\` 已存在（先运行构建即可）。这些渲染命令不等于自动视觉回归。
 
 ## 运行时约定

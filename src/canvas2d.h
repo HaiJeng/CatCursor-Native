@@ -8,6 +8,11 @@
 
 namespace cat {
 
+#ifdef CAT_PROFILE_ALLOCS
+inline uint64_t profileCoverageCells = 0;
+inline uint64_t profileClipCells = 0;
+#endif
+
 constexpr double PI = 3.14159265358979323846;
 constexpr double TAU = 6.28318530717958647692;
 constexpr double DEG = PI / 180.0;
@@ -297,7 +302,11 @@ public:
                 uint8_t* maskRow = sc.clipMask.data() + static_cast<size_t>(y) * width_;
                 float acc = 0.0f;
                 int xEnd = std::min(width_ - 1, maxX + 1);
-                for (int x = 0; x <= xEnd; ++x) {
+                int x0 = std::clamp(minX, 0, xEnd);
+#ifdef CAT_PROFILE_ALLOCS
+                profileClipCells += static_cast<uint64_t>(xEnd - x0 + 1);
+#endif
+                for (int x = x0; x <= xEnd; ++x) {
                     acc += row[x];
                     row[x] = 0.0f;
                     float cov = std::fabs(acc);
@@ -321,7 +330,7 @@ public:
             rasterizePolygonEdges(subpaths_[si].pts, minX, minY, maxX, maxY);
         }
         if (minY <= maxY) {
-            compositeCoverage(minY, maxY, maxX, state_.fillStyle, effAlpha);
+            compositeCoverage(minX, minY, maxY, maxX, state_.fillStyle, effAlpha);
         }
     }
 
@@ -362,7 +371,7 @@ public:
             }
         }
         if (minY <= maxY) {
-            compositeCoverage(minY, maxY, maxX, state_.strokeStyle, effAlpha);
+            compositeCoverage(minX, minY, maxY, maxX, state_.strokeStyle, effAlpha);
         }
     }
 
@@ -530,7 +539,7 @@ private:
         return (x + 128 + ((x + 128) >> 8)) >> 8;
     }
 
-    void compositeCoverage(int minY, int maxY, int maxX, RGBA color, double effAlpha) {
+    void compositeCoverage(int minX, int minY, int maxY, int maxX, RGBA color, double effAlpha) {
         if (minY < dirtyMinY_) dirtyMinY_ = minY;
         if (maxY > dirtyMaxY_) dirtyMaxY_ = maxY;
 
@@ -539,6 +548,10 @@ private:
         const uint32_t sr = color.r, sg = color.g, sb = color.b;
         const bool clipped = state_.clipActive;
         const int xEnd = std::min(width_ - 1, std::max(0, maxX + 1));
+        const int x0 = std::clamp(minX, 0, xEnd);
+#ifdef CAT_PROFILE_ALLOCS
+        profileCoverageCells += static_cast<uint64_t>(maxY - minY + 1) * (xEnd - x0 + 1);
+#endif
 
         for (int y = minY; y <= maxY; ++y) {
             float* row = sc.cover.data() + static_cast<size_t>(y) * stride_;
@@ -546,7 +559,7 @@ private:
             const uint8_t* maskRow = clipped ? (sc.clipMask.data() + static_cast<size_t>(y) * width_) : nullptr;
             float acc = 0.0f;
 
-            for (int x = 0; x <= xEnd; ++x) {
+            for (int x = x0; x <= xEnd; ++x) {
                 acc += row[x];
                 row[x] = 0.0f;
                 float cov = std::fabs(acc);

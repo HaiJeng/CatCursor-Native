@@ -2,6 +2,7 @@
 
 #include "canvas2d.h"
 #include "cat_pose.h"
+#include "perf.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -47,7 +48,7 @@ public:
         }
     }
 
-    void draw(Canvas2D& ctx, const CatPose& Q, const DrawOpts& opts) {
+    void draw(Canvas2D& ctx, const CatPose& Q, const DrawOpts& opts, RenderPerf* perf = nullptr) {
         const CoatPalette& pal = (opts.coat == CatCoat::Orange) ? ORANGE_PAL
                                : (opts.coat == CatCoat::Calico) ? CALICO_PAL
                                                                 : BLACK_PAL;
@@ -56,46 +57,81 @@ public:
         bool hi = (G > 3.0);
         int angStep = hi ? 1 : 2;
 
+        RenderPerfScope solveScope(perf, PerfStage::Solve);
         SolvedRig rig = solvePose(Q);
         buildEllipsoids(rig, Q, false);
+        solveScope.finish();
 
         ctx.save();
         ctx.translate(opts.x, opts.y);
         ctx.scale(J, J);
 
-        if (opts.shadow) drawShadow(ctx, Q, hi);
-        if (opts.fx) drawFx(ctx, Q, rig, -1, false, nullptr);
+        if (opts.shadow) {
+            RenderPerfScope scope(perf, PerfStage::Shadow);
+            drawShadow(ctx, Q, hi);
+        }
+        if (opts.fx) {
+            RenderPerfScope scope(perf, PerfStage::Fx);
+            drawFx(ctx, Q, rig, -1, false, nullptr);
+        }
 
         if (hi) buildEllipsoids(rig, Q, true);
         precomputeSupport(angStep);
-        buildSDF(G, angStep, rig, Q);
+        {
+            RenderPerfScope scope(perf, PerfStage::Sdf);
+            buildSDF(G, angStep, rig, Q);
+        }
 
         if (opts.outline) {
             ctx.setFillStyle(COL_STICKER);
-            marchingSquares(xA_.data(), OUTLINE_ISO, 6, nullptr);
-            traceContours(ctx);
+            {
+                RenderPerfScope scope(perf, PerfStage::Contours);
+                marchingSquares(xA_.data(), OUTLINE_ISO, 6, nullptr);
+                traceContours(ctx);
+            }
+            RenderPerfScope rasterScope(perf, PerfStage::Raster);
             ctx.fill();
         }
 
         ctx.setFillStyle(pal.fur);
-        marchingSquares(xA_.data(), 0.0, 1, nullptr);
-        traceContours(ctx);
-        ctx.fill();
+        {
+            RenderPerfScope scope(perf, PerfStage::Contours);
+            marchingSquares(xA_.data(), 0.0, 1, nullptr);
+            traceContours(ctx);
+        }
+        {
+            RenderPerfScope scope(perf, PerfStage::Raster);
+            ctx.fill();
+        }
 
+        RenderPerfScope coatScope(perf, PerfStage::Coat);
         if (pal.hasStripe) {
             ctx.save();
-            ctx.clip();
+            {
+                RenderPerfScope scope(perf, PerfStage::Clip);
+                ctx.clip();
+            }
             drawStripes(ctx, rig, Q, pal, hi);
             ctx.restore();
         } else if (opts.coat == CatCoat::Calico) {
             ctx.save();
-            ctx.clip();
+            {
+                RenderPerfScope scope(perf, PerfStage::Clip);
+                ctx.clip();
+            }
             drawCalico(ctx, rig, Q, pal, hi);
             ctx.restore();
         }
 
-        drawFace(ctx, rig, Q, pal, G, hi);
-        if (opts.rim) drawRim(ctx, G, rig, pal);
+        coatScope.finish();
+        {
+            RenderPerfScope scope(perf, PerfStage::Face);
+            drawFace(ctx, rig, Q, pal, G, hi);
+        }
+        if (opts.rim) {
+            RenderPerfScope scope(perf, PerfStage::Rim);
+            drawRim(ctx, G, rig, pal);
+        }
 
         if (opts.fx) {
             double localView[4];
@@ -105,6 +141,7 @@ public:
                 localView[2] = (opts.view[2] - opts.x) / J;
                 localView[3] = (opts.view[3] - opts.y) / J;
             }
+            RenderPerfScope scope(perf, PerfStage::Fx);
             drawFx(ctx, Q, rig, +1, opts.hasView, opts.hasView ? localView : nullptr);
         }
 
@@ -1193,10 +1230,11 @@ private:
     struct BandPt {
         Vec3 p, n, t;
     };
+    struct StripeNode { double k; BandPt s; Proj2 q; int no; };
 
     template <typename Fn>
-    void drawStripeBand(Canvas2D& ctx, Fn&& sampleFn, double halfW, int steps, double depthBias, bool taper = true) const {
-        struct Node { double k; BandPt s; Proj2 q; int no; };
+    void drawStripeBand(Canvas2D& ctx, Fn&& sampleFn, double halfW, int steps, double depthBias, bool taper = true) {
+        using Node = StripeNode;
         auto evalNode = [&](double k) -> Node {
             BandPt T = sampleFn(k);
             Proj2 R = project(T.p);
@@ -1212,12 +1250,14 @@ private:
             return {R, iA.no == 2};
         };
 
-        std::vector<Node> seg;
+        auto& seg = stripeSeg_;
         bool startCut = false;
         auto flush = [&](bool endCut) {
             size_t T = seg.size();
             if (T < 2) { seg.clear(); return; }
-            std::vector<double> R(T, 0.0);
+            stripeDist_.resize(T);
+            auto& R = stripeDist_;
+            R[0] = 0.0;
             for (size_t qA = 1; qA < T; ++qA) {
                 R[qA] = R[qA - 1] + std::hypot(seg[qA].q.x - seg[qA - 1].q.x, seg[qA].q.y - seg[qA - 1].q.y);
             }
@@ -1225,8 +1265,9 @@ private:
             double W = smooth(iA, halfW * 1.4, halfW * 4.0);
             double b = halfW * 4.0;
             if (W > 0.05) {
-                std::vector<Proj2> leftSide, rightSide;
-                leftSide.reserve(T); rightSide.reserve(T);
+                auto& leftSide = stripeLeft_;
+                auto& rightSide = stripeRight_;
+                leftSide.clear(); rightSide.clear();
                 for (size_t S = 0; S < T; ++S) {
                     const auto& E = seg[S];
                     double U = halfW * W * (taper ? std::pow(std::max(0.0, 1.0 - E.k * E.k), 0.6) : 1.0);
@@ -1278,7 +1319,7 @@ private:
         flush(false);
     }
 
-    void drawStripes(Canvas2D& ctx, const SolvedRig& rig, const CatPose& y, const CoatPalette& pal, bool hi) const {
+    void drawStripes(Canvas2D& ctx, const SolvedRig& rig, const CatPose& y, const CoatPalette& pal, bool hi) {
         int X = hi ? 28 : 16;
         ctx.setFillStyle(pal.stripe);
         ctx.beginPath();
@@ -1726,7 +1767,7 @@ private:
         ctx.stroke();
     }
 
-    void drawFace(Canvas2D& ctx, const SolvedRig& rig, const CatPose& y, const CoatPalette& pal, double scale, bool hi) const {
+    void drawFace(Canvas2D& ctx, const SolvedRig& rig, const CatPose& y, const CoatPalette& pal, double scale, bool hi) {
         const auto& G = y.eyes;
         double minW = 0.95 / scale;
         double baseAlpha = ctx.globalAlpha();
@@ -1740,7 +1781,8 @@ private:
             double b = smooth(W.eval(0, 0).f, 0.08, 0.26);
             if (b <= 0.0) continue;
             ctx.setGlobalAlpha(baseAlpha * b);
-            std::vector<DecalPt> qA;
+            auto& qA = eyePts_;
+            qA.clear();
             double i = std::max(c, 1.0 - smooth(a, 0.3, 0.55));
             ctx.setStrokeStyle((h > 0.5 || i > 0.5) ? pal.lid : pal.eye);
 
@@ -2258,6 +2300,10 @@ private:
     size_t msContourCount_ = 0;
     std::vector<double> msSmoothTmp_;
     std::vector<float> rimT_, rimR_, rimI_, rimTmp_;
+    std::vector<StripeNode> stripeSeg_;
+    std::vector<double> stripeDist_;
+    std::vector<Proj2> stripeLeft_, stripeRight_;
+    std::vector<DecalPt> eyePts_;
 };
 
 } // namespace cat

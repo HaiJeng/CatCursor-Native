@@ -1243,8 +1243,9 @@ private:
         double N = std::hypot(l_.x, l_.z * FQ) + std::fabs(V_) * 20.0;
         double O = clamp(0.17 - N * 2e-4, 0.09, 0.17);
 
-        struct Cand { double err; int idx; };
-        std::vector<Cand> H;
+        struct StepCandidate { double error; int legIndex; };
+        StepCandidate candidates[4];
+        int candidateCount = 0;
         for (int idx = 0; idx < 4; ++idx) {
             const auto& NA = pose.leg(idx);
             double Cq = k + NA.x * D + NA.z * u;
@@ -1270,8 +1271,9 @@ private:
                 else { st.tx = mix(st.tx, bq, Dq); st.tz = mix(st.tz, QV, Dq); }
                 sA.rx = mix(st.x, st.tx, KA) - Cq;
                 sA.rz = mix(st.z, st.tz, KA) - K;
-                sA.h = st.h * std::sin(PI * st.u);
-                sA.curl = std::max(sA.curl, 0.5 * std::sin(PI * st.u));
+                double hop = std::sin(PI * st.u);
+                sA.h = st.h * hop;
+                sA.curl = std::max(sA.curl, 0.5 * hop);
                 if (st.u >= 1.0) { sA.stepping = false; sA.down = true; sA.h = 0.0; }
             } else {
                 if (sA.down) { sA.rx = sA.x - Cq; sA.rz = sA.z - K; }
@@ -1281,20 +1283,23 @@ private:
                     double dec = std::exp(-dt / 0.05 * vq_);
                     sA.rx *= dec; sA.rz *= dec;
                 }
-                H.push_back({std::hypot(sA.rx, sA.rz * FQ), idx});
+                candidates[candidateCount++] = {std::hypot(sA.rx, sA.rz * FQ), idx};
             }
         }
-        std::sort(H.begin(), H.end(), [](const Cand& a, const Cand& b) { return a.err > b.err; });
+        std::sort(candidates, candidates + candidateCount,
+                  [](const StepCandidate& a, const StepCandidate& b) { return a.error > b.error; });
         static constexpr int pairLeg[4] = {1, 0, 3, 2};
         double MA = (AA && nA_ == ClipId::Idle) ? 2.2 : 9.0;
-        double x = 17.0 * (nA_ == ClipId::Run ? 1.4 : 1.0);
-        int gA = activeSteps;
-        for (const auto& c : H) {
-            if (c.err > x || (c.err > MA && gA < 2 && !feet_[pairLeg[c.idx]].stepping)) {
-                auto& sA = feet_[c.idx];
+        double startError = 17.0 * (nA_ == ClipId::Run ? 1.4 : 1.0);
+        int startedSteps = activeSteps;
+        for (int i = 0; i < candidateCount; ++i) {
+            const auto& c = candidates[i];
+            if (c.error > startError || (c.error > MA && startedSteps < 2 && !feet_[pairLeg[c.legIndex]].stepping)) {
+                auto& sA = feet_[c.legIndex];
                 sA.stepping = true;
-                sA.step = {0.0, c.err > x ? O * 0.75 : O, sA.x, sA.z, 0.0, 0.0, clamp(3.0 + c.err * 0.35, 3.0, 9.0), false};
-                ++gA;
+                sA.step = {0.0, c.error > startError ? O * 0.75 : O, sA.x, sA.z, 0.0, 0.0,
+                           clamp(3.0 + c.error * 0.35, 3.0, 9.0), false};
+                ++startedSteps;
             }
         }
 

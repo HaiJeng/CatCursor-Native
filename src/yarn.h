@@ -159,7 +159,7 @@ public:
         }
     }
 
-    void draw(Canvas2D& ctx) const {
+    void draw(Canvas2D& ctx) {
         double cx = x;
         double cy = z * SE - (y + r) * CE;
         ctx.save();
@@ -176,7 +176,8 @@ public:
         }
 
         // Tail spline points
-        std::vector<std::pair<double, double>> pts;
+        auto& pts = drawPts_;
+        pts.clear();
         pts.reserve(tail.size() + 1);
         pts.push_back({x, z * SE - 2.0});
         for (const auto& t : tail) pts.push_back({t.x, t.z * SE - 1.5});
@@ -267,6 +268,7 @@ private:
     }
 
     std::vector<std::vector<std::array<double, 3>>> strands_;
+    std::vector<std::pair<double, double>> drawPts_;
 };
 
 } // namespace cat

@@ -576,15 +576,39 @@ struct App {
         }
     }
 
-    void savePrefs() const {
-        std::ofstream f(prefsPath(), std::ios::trunc);
-        if (!f) return;
+    bool savePrefs() const {
+        std::wstring path = prefsPath();
+        std::wstring tempPath = path + L".tmp";
         const char* coatStr = (coat == cat::CatCoat::Orange) ? "orange"
                             : (coat == cat::CatCoat::Black)  ? "black"
                                                              : "calico";
-        f << coatStr << "\n"
-          << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
-          << (autoPauseFullscreen ? 1 : 0) << "\n";
+        std::string data = std::string(coatStr) + "\n" + std::to_string(sizeVal) + "\n" +
+            std::to_string(fpsCap) + "\n" + std::to_string(static_cast<int>(cursorStyle)) + "\n" +
+            (autoPauseFullscreen ? "1\n" : "0\n");
+        HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+            written == data.size() && FlushFileBuffers(file);
+        CloseHandle(file);
+        if (!ok) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        if (!MoveFileExW(tempPath.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    void savePrefsWithError() {
+        if (savePrefs()) return;
+        MessageBoxW(msgHwnd,
+            L"设置保存失败，原配置未被替换。请检查程序目录是否可写，或磁盘空间是否充足。本次设置仅在当前运行期间有效。",
+            L"猫猫光标 · 配置保存失败", MB_OK | MB_ICONWARNING);
     }
 
     bool restoreCursor() {
@@ -1222,23 +1246,23 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_app) {
                 bool redrawNow = false;
                 switch (LOWORD(wp)) {
-                    case IDM_COAT_BLACK:  g_app->coat = cat::CatCoat::Black;  g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_COAT_ORANGE: g_app->coat = cat::CatCoat::Orange; g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_COAT_CALICO: g_app->coat = cat::CatCoat::Calico; g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_SIZE_SMALL:  g_app->sizeVal = 55;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_SIZE_MEDIUM: g_app->sizeVal = 78;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_SIZE_LARGE:  g_app->sizeVal = 116; g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_FPS_AUTO:    g_app->fpsCap = 0;    g_app->savePrefs(); break;
-                    case IDM_FPS_60:      g_app->fpsCap = 60;   g_app->savePrefs(); break;
-                    case IDM_FPS_30:      g_app->fpsCap = 30;   g_app->savePrefs(); break;
+                    case IDM_COAT_BLACK:  g_app->coat = cat::CatCoat::Black;  g_app->savePrefsWithError(); redrawNow = true; break;
+                    case IDM_COAT_ORANGE: g_app->coat = cat::CatCoat::Orange; g_app->savePrefsWithError(); redrawNow = true; break;
+                    case IDM_COAT_CALICO: g_app->coat = cat::CatCoat::Calico; g_app->savePrefsWithError(); redrawNow = true; break;
+                    case IDM_SIZE_SMALL:  g_app->sizeVal = 55;  g_app->updateSpriteSizes(); g_app->savePrefsWithError(); redrawNow = true; break;
+                    case IDM_SIZE_MEDIUM: g_app->sizeVal = 78;  g_app->updateSpriteSizes(); g_app->savePrefsWithError(); redrawNow = true; break;
+                    case IDM_SIZE_LARGE:  g_app->sizeVal = 116; g_app->updateSpriteSizes(); g_app->savePrefsWithError(); redrawNow = true; break;
+                    case IDM_FPS_AUTO:    g_app->fpsCap = 0;    g_app->savePrefsWithError(); break;
+                    case IDM_FPS_60:      g_app->fpsCap = 60;   g_app->savePrefsWithError(); break;
+                    case IDM_FPS_30:      g_app->fpsCap = 30;   g_app->savePrefsWithError(); break;
                     case IDM_CUR_CATNIP:
                         g_app->cursorStyle = cat::CursorStyle::CatnipWand;
-                        g_app->savePrefs();
+                        g_app->savePrefsWithError();
                         if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging);
                         break;
                     case IDM_CUR_NATIVE:
                         g_app->cursorStyle = cat::CursorStyle::SystemNative;
-                        g_app->savePrefs();
+                        g_app->savePrefsWithError();
                         if (!g_app->restoreCursor()) {
                             g_app->cursorFaulted = true;
                             PostMessageW(hwnd, WM_APP_CURSOR_ERROR, 0, 0);
@@ -1246,7 +1270,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         break;
                     case IDM_AUTO_FS:
                         g_app->autoPauseFullscreen = !g_app->autoPauseFullscreen;
-                        g_app->savePrefs();
+                        g_app->savePrefsWithError();
                         g_app->checkFullscreen();
                         break;
                     case IDM_AUTOSTART:

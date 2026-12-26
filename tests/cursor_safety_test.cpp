@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 
 static int g_setCalls = 0;
@@ -36,6 +37,7 @@ static UINT g_displayDpi = 192;
 static DWORD g_displayHz = 120;
 static RECT g_displayRect{0, 0, 1920, 1080};
 static int g_displayInfoCalls = 0;
+static bool g_failNextWrite = false;
 static std::wstring g_lastTrayTip;
 static void (*g_onMessageBox)() = nullptr;
 
@@ -94,6 +96,15 @@ BOOL WINAPI CatTestShellNotifyIconW(DWORD action, PNOTIFYICONDATAW data) {
 VOID WINAPI CatTestSleep(DWORD milliseconds) {
     (void)milliseconds;
     ++g_sleepCalls;
+}
+
+BOOL WINAPI CatTestWriteFile(HANDLE file, LPCVOID buffer, DWORD bytes, DWORD* written, LPOVERLAPPED overlapped) {
+    if (g_failNextWrite) {
+        g_failNextWrite = false;
+        SetLastError(ERROR_DISK_FULL);
+        return FALSE;
+    }
+    return WriteFile(file, buffer, bytes, written, overlapped);
 }
 
 BOOL WINAPI CatTestDestroyWindow(HWND hwnd) {
@@ -190,6 +201,7 @@ HWND WINAPI CatTestCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD s
 #define SetWindowsHookExW CatTestSetWindowsHookExW
 #define Shell_NotifyIconW CatTestShellNotifyIconW
 #define Sleep CatTestSleep
+#define WriteFile CatTestWriteFile
 #define DestroyWindow CatTestDestroyWindow
 #define SetSystemCursor CatTestSetSystemCursor
 #define SystemParametersInfoW CatTestSystemParametersInfoW
@@ -203,6 +215,7 @@ HWND WINAPI CatTestCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD s
 #undef SystemParametersInfoW
 #undef SetSystemCursor
 #undef DestroyWindow
+#undef WriteFile
 #undef Sleep
 #undef Shell_NotifyIconW
 #undef SetWindowsHookExW
@@ -250,6 +263,7 @@ void resetFakes() {
     g_displayHz = 120;
     g_displayRect = RECT{0, 0, 1920, 1080};
     g_displayInfoCalls = 0;
+    g_failNextWrite = false;
     g_lastTrayTip.clear();
     g_onMessageBox = nullptr;
 }
@@ -288,6 +302,41 @@ struct AppFixture {
 bool eventIsSignaled(App& app) {
     return WaitForSingleObject(app.activeEvent, 0) == WAIT_OBJECT_0;
 }
+
+struct PrefsFileBackup {
+    std::wstring path;
+    std::wstring tempPath;
+    bool existed = false;
+    std::string bytes;
+
+    PrefsFileBackup() {
+        App probe;
+        path = probe.prefsPath();
+        tempPath = path + L".tmp";
+        DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            throw std::runtime_error("preferences.txt is a directory; refusing to replace it");
+        }
+        std::ifstream in(path, std::ios::binary);
+        if (in) {
+            existed = true;
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        DeleteFileW(path.c_str());
+        DeleteFileW(tempPath.c_str());
+    }
+
+    ~PrefsFileBackup() {
+        DeleteFileW(tempPath.c_str());
+        RemoveDirectoryW(tempPath.c_str());
+        DeleteFileW(path.c_str());
+        RemoveDirectoryW(path.c_str());
+        if (existed) {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+    }
+};
 
 void prepareRender(App& app) {
     app.drawn = false;
@@ -644,6 +693,83 @@ void testResumePresentFailureDoesNotReapplyCursor() {
     CHECK(name, g_lastTrayTip.find(L"呈现") != std::wstring::npos);
 }
 
+void testPrefsSaveLoadAndLegacyFormat() {
+    const char* name = "prefs-save-load-and-legacy-format";
+    PrefsFileBackup backup;
+    {
+        AppFixture f;
+        f.app.coat = cat::CatCoat::Black;
+        f.app.sizeVal = 116;
+        f.app.fpsCap = 30;
+        f.app.cursorStyle = cat::CursorStyle::SystemNative;
+        f.app.autoPauseFullscreen = false;
+        CHECK(name, f.app.savePrefs());
+
+        auto loaded = std::make_unique<App>();
+        loaded->loadPrefs();
+        CHECK(name, loaded->coat == cat::CatCoat::Black);
+        CHECK(name, loaded->sizeVal == 116);
+        CHECK(name, loaded->fpsCap == 30);
+        CHECK(name, loaded->cursorStyle == cat::CursorStyle::SystemNative);
+        CHECK(name, !loaded->autoPauseFullscreen);
+    }
+    {
+        std::ofstream out(backup.path, std::ios::trunc);
+        out << "orange\n55\n";
+        out.close();
+        auto legacy = std::make_unique<App>();
+        legacy->loadPrefs();
+        CHECK(name, legacy->coat == cat::CatCoat::Orange);
+        CHECK(name, legacy->sizeVal == 55);
+        CHECK(name, legacy->fpsCap == 0);
+        CHECK(name, legacy->cursorStyle == cat::CursorStyle::CatnipWand);
+        CHECK(name, legacy->autoPauseFullscreen);
+    }
+}
+
+void testPrefsFailureKeepsOriginalAndWarns() {
+    const char* name = "prefs-failure-keeps-original-and-warns";
+    PrefsFileBackup backup;
+    const std::string original = "orange\n55\n";
+    {
+        std::ofstream out(backup.path, std::ios::trunc);
+        out << original;
+        out.close();
+    }
+    if (!CreateDirectoryW(backup.tempPath.c_str(), nullptr)) {
+        throw std::runtime_error("could not create temporary-path directory");
+    }
+    {
+        AppFixture f;
+        f.app.coat = cat::CatCoat::Black;
+        f.app.savePrefsWithError();
+        CHECK(name, g_messageBoxCalls == 1);
+    }
+    std::ifstream in(backup.path);
+    std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(name, contents == original);
+    RemoveDirectoryW(backup.tempPath.c_str());
+}
+
+void testPrefsWriteFailureKeepsOriginalAndWarns() {
+    const char* name = "prefs-write-failure-keeps-original-and-warns";
+    PrefsFileBackup backup;
+    const std::string original = "calico\n78\n";
+    {
+        std::ofstream out(backup.path, std::ios::trunc);
+        out << original;
+    }
+    AppFixture f;
+    f.app.coat = cat::CatCoat::Black;
+    g_failNextWrite = true;
+    f.app.savePrefsWithError();
+    CHECK(name, g_messageBoxCalls == 1);
+    std::ifstream in(backup.path);
+    std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(name, contents == original);
+    CHECK(name, GetFileAttributesW(backup.tempPath.c_str()) == INVALID_FILE_ATTRIBUTES);
+}
+
 void testDisplaySettingsRefreshWithoutMonitorChange() {
     const char* name = "display-settings-refresh-without-monitor-change";
     AppFixture f;
@@ -704,6 +830,9 @@ void testNativeStylePropagatesRestoreFailure() {
 int main() {
     // 首次解析 shcore 时安装 DPI 替身；之后该替身会转发到真实实现。
     testDisplaySettingsRefreshWithoutMonitorChange();
+    testPrefsSaveLoadAndLegacyFormat();
+    testPrefsFailureKeepsOriginalAndWarns();
+    testPrefsWriteFailureKeepsOriginalAndWarns();
     testPartialFailureRestoresAndLatches();
     testRestoreFailureKeepsGuardEventAndWarns();
     testPauseRestoreFailureWarnsAndKeepsGuardEvent();

@@ -1391,17 +1391,18 @@ int runRenderSamples(const std::wstring& outDir) {
 }
 
 int runRenderCursors(const std::wstring& outPath) {
-    // 3x3 directional bend matrix (Left/Center/Right x Up/Center/Down) inside 32x32 logical box (4x zoom = 128x128 cell)
+    // Full 9x5 quantized bend grid inside 32x32 logical box (4x zoom = 128x128 cell)
     constexpr int CELL = 128;
-    constexpr int W = CELL * 3, H = CELL * 3;
+    constexpr int W = CELL * cat::LaserCursor::QX_CNT;
+    constexpr int H = CELL * cat::LaserCursor::QY_CNT;
     cat::Canvas2D c;
     c.resize(W, H, nullptr);
     c.clear();
 
-    const double bVals[3] = {-1.0, 0.0, 1.0};
-    for (int row = 0; row < 3; ++row) {
-        for (int col = 0; col < 3; ++col) {
-            double x0 = col * CELL, y0 = row * CELL;
+    for (int row = -cat::LaserCursor::QY_HALF; row <= cat::LaserCursor::QY_HALF; ++row) {
+        for (int col = -cat::LaserCursor::QX_HALF; col <= cat::LaserCursor::QX_HALF; ++col) {
+            double x0 = (col + cat::LaserCursor::QX_HALF) * CELL;
+            double y0 = (row + cat::LaserCursor::QY_HALF) * CELL;
             bool dark = ((row + col) & 1) == 1;
             c.setFillStyle(dark ? cat::RGBA::fromHex(0x2B2D30) : cat::RGBA::fromHex(0xF3F4F6));
             c.beginPath();
@@ -1419,14 +1420,18 @@ int runRenderCursors(const std::wstring& outPath) {
             c.moveTo(hx + 8, hy - 8); c.lineTo(hx - 8, hy + 8);
             c.stroke();
 
-            cat::LaserCursor::drawCatnipWand(c, x0, y0, sc, bVals[col], bVals[row]);
+            cat::LaserCursor::drawCatnipWand(c, x0, y0, sc,
+                col / static_cast<double>(cat::LaserCursor::QX_HALF),
+                row / static_cast<double>(cat::LaserCursor::QY_HALF));
         }
     }
 
-    // Verify 48x48 bounding box at neutral AND extreme bend states (confirm zero clipping inside 48x48!)
+    // Verify every cached bend state inside the actual 48x48 cursor bitmap.
     std::ofstream f(getExeDir() + L"\\build\\wand_bbox.txt", std::ios::trunc);
-    for (double by : {-1.0, 0.0, 1.0}) {
-        for (double bx : {-1.0, 0.0, 1.0}) {
+    for (int qy = -cat::LaserCursor::QY_HALF; qy <= cat::LaserCursor::QY_HALF; ++qy) {
+        for (int qx = -cat::LaserCursor::QX_HALF; qx <= cat::LaserCursor::QX_HALF; ++qx) {
+            double bx = qx / static_cast<double>(cat::LaserCursor::QX_HALF);
+            double by = qy / static_cast<double>(cat::LaserCursor::QY_HALF);
             cat::Canvas2D c48;
             c48.resize(48, 48, nullptr);
             c48.clear();

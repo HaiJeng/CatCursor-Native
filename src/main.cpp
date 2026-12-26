@@ -1719,6 +1719,8 @@ int runBench(HINSTANCE hInst, int seconds, int fpsCap, bool profile) {
     constexpr const char* stageNames[] = {
         "controller", "rig", "solve", "sdf", "contours", "raster", "coat", "face", "shadow", "fx", "rim", "clip", "yarn", "present"
     };
+    static_assert(sizeof(stageNames) / sizeof(stageNames[0]) == static_cast<size_t>(cat::PerfStage::Count),
+                  "stageNames must match PerfStage::Count");
     for (size_t i = 0; profile && i < static_cast<size_t>(cat::PerfStage::Count); ++i) {
         auto s = perf.summary(static_cast<cat::PerfStage>(i));
         if (!s.calls) continue;

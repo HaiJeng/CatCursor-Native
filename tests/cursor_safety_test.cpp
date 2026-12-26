@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 
 #include <iostream>
 #include <string>
@@ -18,6 +19,11 @@ static HWND g_lastMessageBoxHwnd = nullptr;
 static std::wstring g_lastMessageBoxText;
 static int g_postCalls = 0;
 static UINT g_lastPostMessage = 0;
+static int g_trayAddCalls = 0;
+static int g_trayFailuresRemaining = 0;
+static int g_sleepCalls = 0;
+static int g_destroyWindowCalls = 0;
+static void (*g_onMessageBox)() = nullptr;
 
 BOOL WINAPI CatTestSetSystemCursor(HCURSOR cursor, DWORD id) {
     (void)id;
@@ -39,6 +45,11 @@ int WINAPI CatTestMessageBoxW(HWND hwnd, LPCWSTR text, LPCWSTR title, UINT type)
     (void)title;
     (void)type;
     ++g_messageBoxCalls;
+    if (g_onMessageBox) {
+        auto callback = g_onMessageBox;
+        g_onMessageBox = nullptr;
+        callback();
+    }
     g_lastMessageBoxHwnd = hwnd;
     g_lastMessageBoxText = text ? text : L"";
     return IDOK;
@@ -53,6 +64,32 @@ BOOL WINAPI CatTestPostMessageW(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     return TRUE;
 }
 
+BOOL WINAPI CatTestShellNotifyIconW(DWORD action, PNOTIFYICONDATAW data) {
+    (void)data;
+    if (action == NIM_ADD) {
+        ++g_trayAddCalls;
+        if (g_trayFailuresRemaining > 0) {
+            --g_trayFailuresRemaining;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+VOID WINAPI CatTestSleep(DWORD milliseconds) {
+    (void)milliseconds;
+    ++g_sleepCalls;
+}
+
+BOOL WINAPI CatTestDestroyWindow(HWND hwnd) {
+    (void)hwnd;
+    ++g_destroyWindowCalls;
+    return TRUE;
+}
+
+#define Shell_NotifyIconW CatTestShellNotifyIconW
+#define Sleep CatTestSleep
+#define DestroyWindow CatTestDestroyWindow
 #define SetSystemCursor CatTestSetSystemCursor
 #define SystemParametersInfoW CatTestSystemParametersInfoW
 #define MessageBoxW CatTestMessageBoxW
@@ -64,6 +101,9 @@ BOOL WINAPI CatTestPostMessageW(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 #undef MessageBoxW
 #undef SystemParametersInfoW
 #undef SetSystemCursor
+#undef DestroyWindow
+#undef Sleep
+#undef Shell_NotifyIconW
 
 namespace {
 
@@ -87,6 +127,11 @@ void resetFakes() {
     g_lastMessageBoxText.clear();
     g_postCalls = 0;
     g_lastPostMessage = 0;
+    g_trayAddCalls = 0;
+    g_trayFailuresRemaining = 0;
+    g_sleepCalls = 0;
+    g_destroyWindowCalls = 0;
+    g_onMessageBox = nullptr;
 }
 
 struct AppFixture {
@@ -261,6 +306,100 @@ void testFailedExitRestoreWarnsOnlyWithoutGuard() {
     }
 }
 
+void testTrayRegistrationRetriesTransientFailure() {
+    const char* name = "tray-registration-retries-transient-failure";
+    AppFixture f;
+    g_trayFailuresRemaining = 2;
+
+    CHECK(name, f.app.addTrayIconWithRetry());
+    CHECK(name, g_trayAddCalls == 3);
+    CHECK(name, g_sleepCalls == 2);
+    CHECK(name, f.app.trayAdded);
+    CHECK(name, !f.app.closing);
+}
+
+void testTrayFailureRestoresAndCloses() {
+    const char* name = "tray-failure-restores-and-closes";
+    AppFixture f;
+    SetEvent(f.app.activeEvent);
+    g_restoreResult = TRUE;
+
+    f.app.handleTrayUnavailable();
+    CHECK(name, !eventIsSignaled(f.app));
+    CHECK(name, f.app.closing);
+    CHECK(name, g_messageBoxCalls == 1);
+    CHECK(name, g_destroyWindowCalls == 1);
+    CHECK(name, g_lastMessageBoxText.find(L"托盘") != std::wstring::npos);
+}
+
+void testTaskbarRestartFailureUsesSameExitPath() {
+    const char* name = "taskbar-restart-failure-uses-same-exit-path";
+    AppFixture f;
+    f.app.taskbarCreatedMsg = RegisterWindowMessageW(L"CatCursorTestTaskbarCreated");
+    g_trayFailuresRemaining = 3;
+
+    msgWndProc(f.app.msgHwnd, f.app.taskbarCreatedMsg, 0, 0);
+    CHECK(name, g_trayAddCalls == 3);
+    CHECK(name, f.app.closing);
+    CHECK(name, g_destroyWindowCalls == 1);
+}
+
+void testGuardDeathIsHandledByUiTimer() {
+    const char* name = "guard-death-is-handled-by-ui-timer";
+    AppFixture f;
+    HANDLE deadGuard = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    f.app.guardProc = deadGuard;
+    SetEvent(f.app.activeEvent);
+
+    msgWndProc(f.app.msgHwnd, WM_TIMER, IDT_FULLSCREEN_CHECK, 0);
+    CHECK(name, g_restoreCalls == 1);
+    CHECK(name, !eventIsSignaled(f.app));
+    CHECK(name, g_destroyWindowCalls == 1);
+
+    CloseHandle(deadGuard);
+    f.app.guardProc = GetCurrentProcess();
+}
+
+void testGuardExitFailureDoesNotRenewWarning() {
+    const char* name = "guard-exit-failure-does-not-renew-warning";
+    AppFixture f;
+    HANDLE deadGuard = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    f.app.guardProc = deadGuard;
+    g_restoreResult = FALSE;
+    g_onMessageBox = []() {
+        msgWndProc(g_app->msgHwnd, WM_TIMER, IDT_FULLSCREEN_CHECK, 0);
+    };
+
+    msgWndProc(f.app.msgHwnd, WM_TIMER, IDT_FULLSCREEN_CHECK, 0);
+    CHECK(name, g_messageBoxCalls == 1);
+    CHECK(name, g_destroyWindowCalls == 1);
+
+    f.app.restoreCursorForExit(); // 模拟主循环结束后的统一清理。
+    CHECK(name, g_messageBoxCalls == 1);
+
+    CloseHandle(deadGuard);
+    f.app.guardProc = GetCurrentProcess();
+}
+
+void testAliveOrClosingGuardDoesNotDestroyWindow() {
+    const char* name = "alive-or-closing-guard-does-not-destroy-window";
+    {
+        AppFixture f;
+        msgWndProc(f.app.msgHwnd, WM_TIMER, IDT_FULLSCREEN_CHECK, 0);
+        CHECK(name, g_destroyWindowCalls == 0);
+    }
+    {
+        AppFixture f;
+        HANDLE deadGuard = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+        f.app.guardProc = deadGuard;
+        f.app.closing = true;
+        msgWndProc(f.app.msgHwnd, WM_TIMER, IDT_FULLSCREEN_CHECK, 0);
+        CHECK(name, g_destroyWindowCalls == 0);
+        CloseHandle(deadGuard);
+        f.app.guardProc = GetCurrentProcess();
+    }
+}
+
 void testSelfTestNeverTouchesSystemCursor() {
     const char* name = "self-test-never-touches-system-cursor";
     AppFixture f;
@@ -295,6 +434,12 @@ int main() {
     testNativeMenuUsesSameFailurePath();
     testManualResumeRetriesFailedRestoreWhileEventRemains();
     testFailedExitRestoreWarnsOnlyWithoutGuard();
+    testTrayRegistrationRetriesTransientFailure();
+    testTrayFailureRestoresAndCloses();
+    testTaskbarRestartFailureUsesSameExitPath();
+    testGuardDeathIsHandledByUiTimer();
+    testGuardExitFailureDoesNotRenewWarning();
+    testAliveOrClosingGuardDoesNotDestroyWindow();
     testSelfTestNeverTouchesSystemCursor();
     testNativeStylePropagatesRestoreFailure();
     if (g_failures) {

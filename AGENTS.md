@@ -2,7 +2,7 @@
 
 ## 项目结构与构建
 
-- 仅支持 Windows 的 C++20 / Win32 程序，无包管理器、CMake、lint/format 配置或 CI。编译本身就是主要的静态检查；`tests/cursor_safety_test.cpp` 是唯一的无框架回归测试，覆盖光标故障处理，没有测试过滤参数。
+- 仅支持 Windows 的 C++20 / Win32 程序，无包管理器、CMake、lint/format 配置或 CI。编译本身就是主要的静态检查；`tests/cursor_safety_test.cpp` 是唯一的无框架回归测试，覆盖光标故障、托盘注册和守护退出，没有测试过滤参数。
 - `src/main.cpp` 是唯一编译单元，包含 `src/*.h`：`App` 负责窗口、托盘、鼠标钩子、守护进程和生命周期；`canvas2d.h` 是软件光栅器，`cat_controller.h`/`cat_clips.h` 负责动作状态与动画，`cat_rig.h` 负责猫的绘制，`laser.h` 负责系统光标。新增 `.cpp` 不会被自动编译。
 - 在仓库根目录用 PowerShell 构建：
 
@@ -15,7 +15,7 @@
 
 ## 验证
 
-修改光标故障处理后，先运行无桌面副作用的回归测试（会编译 `tests/cursor_safety_test.cpp`，用 Win32 调用替身覆盖失败回滚）：
+修改光标故障、托盘注册或守护退出后，先运行无桌面副作用的回归测试（会编译 `tests/cursor_safety_test.cpp`，用 Win32 调用替身覆盖失败路径）：
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\run_cursor_safety_test.ps1

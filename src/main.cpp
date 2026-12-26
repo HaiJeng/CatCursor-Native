@@ -1801,8 +1801,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
             POINT curPt{};
             GetCursorPos(&curPt);
             app.pollPointer(curPt, now);
+            app.armNextTimer(now); // 从渲染前开始计时，避免每帧额外叠加渲染耗时。
             app.renderFrame(now);
-            app.armNextTimer(now);
         }
     }
 

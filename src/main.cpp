@@ -629,7 +629,7 @@ struct App {
         showCursorRestoreError(nullptr); // 主窗口可能已经销毁，不能用旧 HWND 作 owner。
     }
 
-    bool applyCursor(bool hidden) {
+    bool applyCursor(bool hidden, bool primaryOnly = false) {
         if (selfTest) return true;
         if (cursorFaulted) return false;
         if (cursorStyle == cat::CursorStyle::SystemNative) {
@@ -637,7 +637,7 @@ struct App {
         } else {
             if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
             SetEvent(activeEvent);
-            if (cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy)) return true;
+            if (cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy, primaryOnly)) return true;
             restoreCursor();
         }
 
@@ -713,7 +713,7 @@ struct App {
             wandQx = nqx;
             wandQy = nqy;
             wandLastSwapMs = now;
-            if (drawn) applyCursor(false);
+            if (drawn) applyCursor(false, !returningToRest); // 动画更新只换主箭头，回正时才同步全部角色。
         }
     }
 

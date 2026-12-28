@@ -260,10 +260,12 @@ public:
     }
 
     // Lazily cached hardware cursor bank so repeated bend states cost ZERO re-rasterization
-    static bool apply(bool hidden, CursorStyle style = CursorStyle::CatnipWand, int qx = 0, int qy = 0) {
+    static bool apply(bool hidden, CursorStyle style = CursorStyle::CatnipWand, int qx = 0, int qy = 0,
+                      bool primaryOnly = false) {
         if (style == CursorStyle::SystemNative) {
             return restore();
         }
+        if (hidden) primaryOnly = false; // 拖动隐藏必须覆盖所有系统角色。
         int size = std::max(32, GetSystemMetrics(SM_CXCURSOR));
         if (size != cache().size) {
             cleanupCache();
@@ -291,6 +293,7 @@ public:
 
         bool ok = true;
         for (DWORD id : CURSOR_IDS) {
+            if (primaryOnly && id != CURSOR_IDS[0]) continue;
             HICON copy = CopyIcon(tmpl);
             if (!copy || !SetSystemCursor(static_cast<HCURSOR>(copy), id)) {
                 if (copy) DestroyIcon(copy);

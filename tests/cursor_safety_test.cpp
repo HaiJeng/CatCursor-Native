@@ -817,6 +817,24 @@ void testPrefsReplaceFailureKeepsOriginalAndWarns() {
     CHECK(name, GetFileAttributesW(backup.tempPath.c_str()) == INVALID_FILE_ATTRIBUTES);
 }
 
+void testLaserCursorPrimaryOnlyUpdatesArrow() {
+    const char* name = "laser-cursor-primary-only-updates-arrow";
+    g_setCalls = 0;
+    bool ok = cat::LaserCursor::apply(false, cat::CursorStyle::CatnipWand, 1, 1, true);
+    CHECK(name, ok);
+    CHECK(name, g_setCalls == 1); // 弯曲动画只替换当前最常见的主箭头。
+
+    g_setCalls = 0;
+    ok = cat::LaserCursor::apply(false, cat::CursorStyle::CatnipWand, 1, 1);
+    CHECK(name, ok);
+    CHECK(name, g_setCalls == 14); // 显式应用仍覆盖全部系统角色。
+
+    g_setCalls = 0;
+    ok = cat::LaserCursor::apply(true, cat::CursorStyle::CatnipWand, 0, 0, true);
+    CHECK(name, ok);
+    CHECK(name, g_setCalls == 14); // 拖动隐藏必须隐藏全部角色。
+}
+
 void testWandBendCoalescesCursorSwaps() {
     const char* name = "wand-bend-coalesces-cursor-swaps";
     AppFixture f;
@@ -833,6 +851,7 @@ void testWandBendCoalescesCursorSwaps() {
     }
     int duringMotion = g_setCalls;
     CHECK(name, duringMotion > 0);
+    CHECK(name, duringMotion <= 3); // 弯曲更新不得每次重设全部 14 个角色。
 
     for (int i = 0; i < 2; ++i) {
         t += 1.0;
@@ -1053,6 +1072,7 @@ void testNativeStylePropagatesRestoreFailure() {
 
 int main() {
     // 首次解析 shcore 时安装 DPI 替身；之后该替身会转发到真实实现。
+    testLaserCursorPrimaryOnlyUpdatesArrow();
     testWandBendCoalescesCursorSwaps();
     testSleepRefreshRateSelection();
     testCanvasBoundsAndClipPixels();

@@ -36,6 +36,8 @@ public:
         double hotX = 0, hotY = 0;
         GripOut grip;
         double away = 0;
+        double clipNoteAlpha = 0.0;
+        double clipNoteToss = 0.0;
         const char* state = "idle";
     };
 
@@ -65,6 +67,59 @@ public:
             shake_.reset();
             startDash();
         }
+    }
+
+    // Smoothly remap all internal coordinates when crossing between monitors (zero cross-screen teleport).
+    void remapMonitor(double oldLeft, double oldTop, double oldDpi,
+                      double newLeft, double newTop, double newDpi,
+                      double newW, double newH) {
+        if (!(oldDpi > 0.0) || !(newDpi > 0.0)) {
+            setBounds(newW, newH);
+            return;
+        }
+        auto mapDipX = [&](double ox) { return (ox * oldDpi + (oldLeft - newLeft)) / newDpi; };
+        auto mapDipY = [&](double oy) { return (oy * oldDpi + (oldTop - newTop)) / newDpi; };
+        auto mapWorldX = [&](double wx) { return wq(mapDipX(toScrX(wx))); };
+        auto mapWorldZ = [&](double wz) { return Bq(mapDipY(toScrY(wz))); };
+
+        PA_ = newW > 0 ? newW : 1e30;
+        Uq_ = newH > 0 ? newH : 1e30;
+
+        t_.x = mapWorldX(t_.x); t_.z = mapWorldZ(t_.z);
+        C_.x = mapWorldX(C_.x); C_.z = mapWorldZ(C_.z);
+        MV_  = mapWorldX(MV_);  M_   = mapWorldZ(M_);
+        if (pA_.hasH) { pA_.hx = mapWorldX(pA_.hx); pA_.hz = mapWorldZ(pA_.hz); }
+        if (mA_.active) { mA_.x = mapWorldX(mA_.x); mA_.z = mapWorldZ(mA_.z); }
+        if (IA_.active) {
+            IA_.px = mapDipX(IA_.px); IA_.py = mapDipY(IA_.py);
+            IA_.x  = mapWorldX(IA_.x); IA_.z = mapWorldZ(IA_.z);
+        }
+        if (j_.active && j_.hasH) { j_.hx = mapWorldX(j_.hx); j_.hz = mapWorldZ(j_.hz); }
+        for (int i = 0; i < 4; ++i) {
+            if (!feet_[i].inited) continue;
+            feet_[i].x = mapWorldX(feet_[i].x);
+            feet_[i].z = mapWorldZ(feet_[i].z);
+            if (feet_[i].stepping) {
+                feet_[i].step.x = mapWorldX(feet_[i].step.x);
+                feet_[i].step.z = mapWorldZ(feet_[i].step.z);
+                if (feet_[i].step.hasTarget) {
+                    feet_[i].step.tx = mapWorldX(feet_[i].step.tx);
+                    feet_[i].step.tz = mapWorldZ(feet_[i].step.tz);
+                }
+            }
+        }
+        RA_.x = clamp(mapDipX(RA_.x), 0.0, PA_);
+        RA_.y = clamp(mapDipY(RA_.y), 0.0, Uq_);
+        Sq_.x = mapDipX(Sq_.x);
+        Sq_.y = mapDipY(Sq_.y);
+        for (auto& pt : RA_.hist) {
+            pt.x = mapDipX(pt.x);
+            pt.y = mapDipY(pt.y);
+        }
+        shake_.reset();
+        hasLastOut_ = false;
+        hasPrevPtr_ = false;
+        headAimHold_ = 0.0;
     }
 
     void setScale(double s) {
@@ -119,12 +174,82 @@ public:
         bA_.until = std::max(bA_.until, std::min(nowMs, lV_ + 100.0) + TUNE_ROLL_QUIET * 1000.0);
     }
 
+    void setFunAnimations(bool enabled) {
+        funAnims_ = enabled;
+        if (!enabled) {
+            mq_ = false;
+            edgePerch_ = false;
+            perchW_ = 0.0;
+            startleT_ = 0.0;
+            headAimHold_ = 0.0;
+            clipPopT_ = 0.0;
+            clipDeliverT_ = 0.0;
+            clipCarryUntil_ = -1e9;
+            clipNoteAlpha_ = 0.0;
+            clipTossT_ = 0.0;
+            if (isFunClip(pA_.name)) {
+                switchState(ClipId::Idle, 0.14);
+                nA_ = ClipId::Idle; WA_ = 0.0;
+            }
+        }
+    }
+
+    // 1) System busy cursor -> seated Loading spinner animation
+    void setSystemLoading(bool busy) {
+        mq_ = funAnims_ ? busy : false;
+    }
+
+    // 7) Resting near the taskbar edge -> relaxed dangling-tail perch sway
+    void setEdgePerch(bool onEdge) {
+        edgePerch_ = funAnims_ ? onEdge : false;
+    }
+
+    // 6a) Clipboard copy (WM_CLIPBOARDUPDATE or Ctrl+C/X): joyful hop & hold a tiny paper note in mouth!
+    void onClipboardCopy(double nowMs) {
+        if (!funAnims_ || kA_ || pA_.name == ClipId::SpinFall) return;
+        if (nowMs < nextClipPopMs_) return;
+        nextClipPopMs_ = nowMs + 600.0;
+        clipPopT_ = 1.0;
+        clipTossT_ = 0.0;
+        clipNoteAlpha_ = 1.0;
+        clipCarryUntil_ = nowMs + 8000.0;
+        if (isRestClip(pA_.name) || isFunClip(pA_.name)) wakeUp(true);
+    }
+
+    // 6b) Clipboard paste (Ctrl+V): double-paw forward shove & toss the paper note out!
+    void onClipboardPaste(double nowMs) {
+        if (!funAnims_ || kA_ || pA_.name == ClipId::SpinFall || (mA_.active && mA_.on)) return;
+        if (nowMs < nextClipPasteMs_) return;
+        nextClipPasteMs_ = nowMs + 600.0;
+        clipCarryUntil_ = -1e9;
+        clipDeliverT_ = 1.0;
+        clipTossT_ = 0.001; // starts 0 -> 1 forward toss animation
+        clipNoteAlpha_ = 1.0;
+        if (isRestClip(pA_.name) || isFunClip(pA_.name)) wakeUp(true);
+        queuePaw(PawSide::Both);
+    }
+
     void press(PawSide side, double x, double y, double nowMs) {
         pointerMove(x, y, nowMs);
         IA_.active = false;
         zA_.reset();
         XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
         if (pA_.name == ClipId::SpinFall || (mA_.active && mA_.on)) return;
+        if (isFunClip(pA_.name)) {
+            switchState(ClipId::Idle, 0.12);
+            WA_ = 0.0; nA_ = ClipId::Idle;
+        }
+        // 2a) Rapid triple-click playfully makes the cat shout "MEOW!"
+        if (funAnims_) {
+            clickTimes_[clickIdx_] = nowMs;
+            clickIdx_ = (clickIdx_ + 1) % 3;
+            double oldest = clickTimes_[clickIdx_];
+            if (oldest > 0.0 && (nowMs - oldest) < 650.0 && nowMs >= nextTripleMeowMs_) {
+                nextTripleMeowMs_ = nowMs + 4000.0;
+                clickTimes_[0] = clickTimes_[1] = clickTimes_[2] = 0.0;
+                meow(0.95);
+            }
+        }
         if (hasQueuedDashPress_) {
             eA_.push_back(side);
             if (eA_.size() > 3) eA_.erase(eA_.begin());
@@ -186,8 +311,24 @@ public:
         return true;
     }
 
+    // Playful window-resize helper animation: cat braces both paws onto the window border,
+    // leans back/forward with effort, flattens ears slightly, and wags tail energetically!
+    bool setResizeTug(bool active) {
+        if (active) {
+            bool ok = grab(4.0, 0.0);
+            mA_.tug = ok;
+            return ok;
+        }
+        mA_.tug = false;
+        drop();
+        return true;
+    }
+
     void drop() {
-        if (mA_.active) mA_.on = false;
+        if (mA_.active) {
+            mA_.on = false;
+            mA_.tug = false;
+        }
     }
 
     // Trigger clip for self-test / demo
@@ -226,6 +367,12 @@ public:
 
     // Adaptive target frame rate hint: 0=active full refresh, 1=gentle transition (60Hz), 2=calm sit/sleep/idle (30Hz)
     int motionTier() const {
+        if (isFunClip(pA_.name) || startleT_ > 0.0 || clipPopT_ > 0.0 || clipDeliverT_ > 0.0 || clipTossT_ > 0.0) {
+            return 0;
+        }
+        if (perchW_ > 0.05 && (pA_.name == ClipId::Sit || (pA_.name == ClipId::Idle && nA_ == ClipId::Idle))) {
+            return 1;
+        }
         if ((pA_.name == ClipId::Sleep || pA_.name == ClipId::Sit || (pA_.name == ClipId::Idle && nA_ == ClipId::Idle)) &&
             !j_.active && !mA_.active && !tq_.active && !w_.active && !Z_.active && !dq_.active &&
             std::fabs(V_) < 0.1 && rq_ < 2.0 && lV_ >= bA_.until) {
@@ -264,7 +411,9 @@ public:
             if (!(CA == ClipId::Purr360 && pA_.name == ClipId::SpinFall)) {
                 j_.active = false; xA_.clear(); hasQueuedDashPress_ = false; eA_.clear();
                 Z_.active = false; IA_.active = false; w_.active = false;
+                startleT_ = 0.0; headAimHold_ = 0.0;
                 switchState(CA, 0.1);
+                pA_.spinDir = pendingSpinDir_;
                 pA_.hasH = true;
                 pA_.hx = (eV_ > 0.0) ? MV_ : C_.x;
                 pA_.hz = (eV_ > 0.0) ? M_ : C_.z;
@@ -282,6 +431,7 @@ public:
         bool u = (lV_ < bA_.until);
         if (u && pA_.name != ClipId::Roll && pA_.name != ClipId::SpinFall && !j_.active && !hasQueuedDashPress_ && !mA_.active) {
             IA_.active = false; Z_.active = false; zA_.reset();
+            startleT_ = 0.0; headAimHold_ = 0.0;
             switchState(ClipId::Roll, 0.15);
             pA_.v = 0.0; pA_.sum = 0.0;
             double CA = 65.0 * DEG * (std::sin(q_) > 0.0 ? 1.0 : -1.0);
@@ -309,13 +459,72 @@ public:
                 nA_ = ClipId::Idle; WA_ = 0.0;
                 n_ = lV_ + 1200.0;
             }
+        } else if (pA_.name == ClipId::PounceWiggle) {
+            pA_.t += dt / meta.duration;
+            XA_ = 0.0;
+            double distNow = std::hypot(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z) - oA_;
+            // Aim eagerly at the distant target while wiggling
+            double aimYaw = std::atan2(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z);
+            q_ = CatPose::wrap(q_ + CatPose::wrap(aimYaw - q_) * (1.0 - std::exp(-dt / 0.045)));
+            g_ = q_;
+            if (distNow < 85.0) {
+                switchState(ClipId::Idle, 0.10);
+                nA_ = ClipId::Idle; WA_ = 0.0;
+            } else if (pA_.t >= 1.0) {
+                switchState(ClipId::Idle, 0.09);
+                nA_ = ClipId::Idle; WA_ = 0.0;
+                startDash();
+            }
+        } else if (pA_.name == ClipId::BigStretch) {
+            pA_.t += dt / meta.duration;
+            if (D || mq_) {
+                switchState(ClipId::Idle, 0.14);
+                nA_ = ClipId::Idle; WA_ = 0.0; XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
+            } else if (pA_.t >= 1.0) {
+                switchState(ClipId::Idle, 0.18);
+                nA_ = ClipId::Idle; WA_ = 0.0; XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
+                if (funAnims_ && lV_ >= nextWakeMeowMs_) {
+                    nextWakeMeowMs_ = lV_ + 20000.0;
+                    meow(0.55);
+                }
+            }
+        } else if (pA_.name == ClipId::HeadShake) {
+            pA_.t += dt / meta.duration;
+            if (D || mq_) {
+                switchState(ClipId::Idle, 0.12);
+                nA_ = ClipId::Idle; WA_ = 0.0;
+            } else if (pA_.t >= 1.0) {
+                switchState(ClipId::Idle, 0.14);
+                nA_ = ClipId::Idle; WA_ = 0.0;
+            }
+        } else if (pA_.name == ClipId::GroomPaw || pA_.name == ClipId::TailChase) {
+            pA_.t += dt / meta.duration;
+            if (D || mq_) {
+                switchState(ClipId::Idle, 0.14);
+                nA_ = ClipId::Idle; WA_ = 0.0; XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
+            } else if (pA_.t >= 1.0) {
+                switchState(ClipId::Sit, 0.22);
+                XA_ = 1.95; // sit briefly then drift naturally into LieDown -> Sleep (30Hz)
+            }
         } else if (pA_.name == ClipId::Wake) {
             bool fast = !pA_.full;
-            pA_.t += dt / (fast ? (0.26 / riseAt_) : meta.duration);
+            pA_.t += dt / (fast ? (0.16 / riseAt_) : meta.duration);
+            if (fast) {
+                // Smoothly turn gaze/body toward the cursor while standing up in place (zero belly-slide!)
+                double aimYaw = std::atan2(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z);
+                q_ = CatPose::wrap(q_ + CatPose::wrap(aimYaw - q_) * (1.0 - std::exp(-dt / 0.08)));
+                g_ = q_;
+            }
             if (pA_.full && (U > std::max(26.0, FA_) || (S > 260.0 && U > FA_ + 8.0))) wakeUp(true);
             if (fast ? (pA_.t >= riseAt_) : (pA_.t >= 1.0)) {
-                switchState(ClipId::Idle, fast ? 0.18 : 0.05);
-                nA_ = ClipId::Idle; WA_ = 0.0; XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
+                if (!fast && funAnims_ && !D && lV_ >= nextBigStretchMs_) {
+                    nextBigStretchMs_ = lV_ + 16000.0;
+                    switchState(ClipId::BigStretch, 0.18);
+                    XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
+                } else {
+                    switchState(ClipId::Idle, fast ? 0.14 : 0.05);
+                    nA_ = ClipId::Idle; WA_ = 0.0; XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
+                }
             }
         } else if (isRestClip(pA_.name)) {
             pA_.t += dt / meta.duration;
@@ -323,6 +532,10 @@ public:
                 wakeUp(U > 26.0 || S > 260.0 || mq_);
             } else if (pA_.name == ClipId::LieDown && pA_.t >= 1.0) {
                 switchState(ClipId::Sleep, 0.05);
+            } else if (pA_.name == ClipId::Sit && funAnims_ && !edgePerch_ && XA_ > 1.45 && lV_ >= nextIdlePlayMs_) {
+                nextIdlePlayMs_ = lV_ + 20000.0;
+                idlePlayToggle_ = !idlePlayToggle_;
+                switchState(idlePlayToggle_ ? ClipId::GroomPaw : ClipId::TailChase, 0.22);
             } else if (pA_.name == ClipId::Sit && XA_ > 2.2) {
                 switchState(ClipId::LieDown, 0.12, sitAt_);
             }
@@ -395,11 +608,120 @@ public:
         if (Z_.active && (std::fabs(CatPose::wrap(Z_.to - q_)) < 0.03 || j_.active)) Z_.active = false;
 
         if (pA_.name == ClipId::SpinFall && pA_.t > 0.05 && pA_.t < 0.4) {
-            q_ = CatPose::wrap(q_ + CatPose::wrap(HA - q_) * std::min(1.0, dt / (0.4 - pA_.t) / clips.meta(ClipId::SpinFall).duration));
+            double restTarget = (pA_.spinDir < 0.0) ? -HA : HA;
+            q_ = CatPose::wrap(q_ + CatPose::wrap(restTarget - q_) * std::min(1.0, dt / (0.4 - pA_.t) / clips.meta(ClipId::SpinFall).duration));
             g_ = q_;
         }
 
-        if (pA_.name != ClipId::SpinFall && !isRestClip(pA_.name) && !(pA_.name == ClipId::Wake && pA_.full)) {
+        // 8) Head-boop startle: use the EXACT CatRig-projected 2D screen head center (with HEAD_PULL=0.85),
+        // segment-to-head hit test (never misses fast flicks), instant+smoothed approach velocity (works even
+        // on short 30-DIP pokes & sleeping cats), and a brief 180ms freeze-grace so 2.67x Z foreshortening
+        // doesn't make the cat flee northward before your cursor can touch its head!
+        bool headAiming = false;
+        bool pettingOrShaking = (shakeRes_.n >= 2 || eV_ > 0.05 || (lV_ - d_) < 450.0 || lV_ < n_ || pendingTrick_.has_value());
+        {
+            double hx = hasLastOut_ ? mix(lastOut_.pose.chest.x, lastOut_.pose.head.x, 0.85) : 0.0;
+            double hy = hasLastOut_ ? (mix(lastOut_.pose.chest.y, lastOut_.pose.head.y, 0.85) + lastOut_.pose.root.y) : 44.0;
+            double hz = hasLastOut_ ? mix(lastOut_.pose.chest.z, lastOut_.pose.head.z, 0.85) : 18.0;
+            double yawH = hasLastOut_ ? lastOut_.pose.root.yaw : q_;
+            double csH = std::cos(yawH), snH = std::sin(yawH);
+            double wxH = hx * csH + hz * snH;
+            double wzH = -hx * snH + hz * csH;
+            double headScrX = toScrX(t_.x) + wxH * GA_;
+            double headScrY = toScrY(t_.z) + (wzH * CatRig::SE - hy * CatRig::CE) * GA_;
+
+            if (!hasPrevPtr_) {
+                prevPtrX_ = RA_.x; prevPtrY_ = RA_.y; hasPrevPtr_ = true;
+                prevHeadDist_ = std::hypot(RA_.x - headScrX, RA_.y - headScrY);
+            }
+            double stepX = RA_.x - prevPtrX_;
+            double stepY = RA_.y - prevPtrY_;
+            double stepLen = std::hypot(stepX, stepY);
+            double instSpd = stepLen / std::max(dt, 0.004);
+            double pokeSpd = std::max(S, instSpd);
+
+            // Closest distance from cursor movement segment [prevPtr -> RA_] to headScr
+            double segT = 0.0;
+            if (stepLen > 1e-4) {
+                segT = clamp(((headScrX - prevPtrX_) * stepX + (headScrY - prevPtrY_) * stepY) / (stepLen * stepLen), 0.0, 1.0);
+            }
+            double nearX = prevPtrX_ + stepX * segT;
+            double nearY = prevPtrY_ + stepY * segT;
+            double segHeadDist = std::hypot(nearX - headScrX, nearY - headScrY);
+            double headDist = std::hypot(RA_.x - headScrX, RA_.y - headScrY);
+
+            double rxH = headScrX - prevPtrX_;
+            double ryH = headScrY - prevPtrY_;
+            double rLenH = std::hypot(rxH, ryH);
+            double velApproach = (rLenH > 1.0) ? ((E.first * rxH + E.second * ryH) / rLenH) : 0.0;
+            double instApproach = (rLenH > 1.0) ? ((stepX * rxH + stepY * ryH) / (rLenH * std::max(dt, 0.004))) : 0.0;
+            double pokeApproach = std::max(velApproach, instApproach);
+            // Direction alignment toward the cat's head (uses 50ms velocity too so 120Hz zero-delta frames don't drop aim!)
+            double cosToHead = -1.0;
+            if (rLenH > 1.0) {
+                if (stepLen > 0.3) cosToHead = std::max(cosToHead, (stepX * rxH + stepY * ryH) / (stepLen * rLenH));
+                if (S > 12.0)      cosToHead = std::max(cosToHead, (E.first * rxH + E.second * ryH) / (S * rLenH));
+            }
+
+            // Issue #11 + Purr360 conflict-free priority:
+            // - Strictly blocked during Sleep / LieDown / Wake (never hovers while curled asleep!)
+            // - Strictly blocked during Purr360 / SpinFall / Roll / PounceWiggle / BigStretch / gentle petting (eV_ > 0.05 or lV_ < n_)
+            // - Strictly blocked during Run / Dash / fast sprint (rq_ >= 150) (never interrupts vigorous chasing!)
+            // - Separated from gentle petting by velocity: gentle strokes (<420 DIP/s) pet & purr; brisk direct pokes (>420 DIP/s) startle!
+            bool awakeNotRunning = (pA_.name != ClipId::Sleep && pA_.name != ClipId::LieDown && pA_.name != ClipId::Wake &&
+                                    pA_.name != ClipId::SpinFall && pA_.name != ClipId::Purr360 && pA_.name != ClipId::Roll &&
+                                    pA_.name != ClipId::PounceWiggle && pA_.name != ClipId::BigStretch &&
+                                    nA_ != ClipId::Run && !w_.active && rq_ < 150.0);
+            bool canStartle = funAnims_ && !kA_ && awakeNotRunning && !pettingOrShaking && !mA_.active && !j_.active &&
+                              lV_ >= nextStartleMs_;
+
+            if (canStartle && segHeadDist < 38.0 * GA_ &&
+                ((pokeApproach > 420.0 && cosToHead > 0.40) || (pokeSpd > 480.0 && cosToHead > 0.55 && prevHeadDist_ > 26.0 * GA_))) {
+                startleT_ = 1.0;
+                nextStartleMs_ = lV_ + 2800.0;
+                headAimHold_ = 0.0;
+                w_.active = false;
+                if (pA_.name == ClipId::Sit || pA_.name == ClipId::GroomPaw || pA_.name == ClipId::Loading) wakeUp(true);
+            } else if (canStartle && headDist < 95.0 * GA_ && cosToHead > 0.58 && pokeApproach > 260.0) {
+                // Only hold position briefly (up to 0.20s) on a brisk direct poke toward the head,
+                // so gentle petting strokes (<400 DIP/s) around the head stay 100% fluid and unblocked!
+                if (headAimHold_ < 0.20) {
+                    headAimHold_ += dt;
+                    headAiming = true;
+                }
+            } else {
+                headAimHold_ = std::max(0.0, headAimHold_ - dt * 4.0);
+            }
+
+            prevPtrX_ = RA_.x;
+            prevPtrY_ = RA_.y;
+            prevHeadDist_ = headDist;
+        }
+
+        // 3) Pounce butt-wiggle trigger: armed whenever the cat was calm (Idle/Sit/LieDown/Sleep/Groom/TailChase)
+        // for >= 0.30s; require BOTH world distance > 135 AND genuine 2D screen distance > 155*GA_ (so small vertical
+        // upward nudges don't false-trigger via 2.67x Z foreshortening), and yield to petting/shaking gestures!
+        if (funAnims_ && !kA_ && !headAiming && !pettingOrShaking && startleT_ <= 0.0 &&
+            pA_.name == ClipId::Idle &&
+            !j_.active && !mA_.active && !Z_.active && runDur_ < 0.30 &&
+            lV_ <= pounceArmedUntil_ && lV_ >= nextPounceMs_) {
+            double farDist = std::hypot(N - t_.x, O - t_.z) - oA_;
+            double scrFar  = std::hypot(RA_.x - toScrX(t_.x), RA_.y - toScrY(t_.z));
+            if (farDist > 135.0 && scrFar > 155.0 * GA_) {
+                pounceArmedUntil_ = -1e9;
+                nextPounceMs_ = lV_ + 4500.0;
+                hq_ = 0.0;
+                w_.active = false;
+                nA_ = ClipId::Idle; WA_ = 0.0; runDur_ = 0.0;
+                switchState(ClipId::PounceWiggle, 0.08);
+            }
+        }
+
+        // Hold grounded position during Wake (stand up cleanly before walking/running, zero belly-slide!)
+        // and during startle arched-back hiss pose (never hangs in mid-air!)
+        bool startleFreeze = (startleT_ > 0.42) || headAiming;
+        if (pA_.name != ClipId::SpinFall && !isRestClip(pA_.name) && !isFunClip(pA_.name) &&
+            pA_.name != ClipId::Wake && !startleFreeze) {
             int sub = std::max(1, static_cast<int>(std::ceil(dt / 0.006)));
             double sdt = dt / sub;
             double vqSum = 0.0, mqSum = 0.0;
@@ -450,11 +772,46 @@ public:
                 nA_ = ClipId::Walk;
             }
             if (K <= TUNE_RUN_ON) YA_ = 0.0;
+            if (nA_ == ClipId::Run) {
+                runDur_ += dt;
+                calmStillDur_ = 0.0;
+                if (runDur_ >= 0.30) pounceArmedUntil_ = -1e9;
+            } else if (nA_ == ClipId::Idle) {
+                calmStillDur_ += dt;
+                if (calmStillDur_ >= 0.30) pounceArmedUntil_ = lV_ + 850.0;
+            } else {
+                calmStillDur_ = 0.0;
+            }
             if (nA_ != prevGait) {
-                if (nA_ == ClipId::Idle) { WA_ = 0.0; startBlend(0.17); }
-                else { vA_ = matchGaitPhase(nA_); startBlend(prevGait == ClipId::Idle ? 0.13 : 0.11); }
+                if (nA_ == ClipId::Idle) {
+                    WA_ = 0.0;
+                    // 4b) Crisp fluff head-shake after a sustained sprint (yields to startle/petting/shaking)
+                    if (funAnims_ && !kA_ && runDur_ >= 0.75 && lV_ >= nextHeadShakeMs_ &&
+                        !j_.active && !mA_.active && startleT_ <= 0.0 && !pettingOrShaking) {
+                        nextHeadShakeMs_ = lV_ + 14000.0;
+                        runDur_ = 0.0;
+                        switchState(ClipId::HeadShake, 0.10);
+                    } else {
+                        runDur_ = 0.0;
+                        startBlend(0.17);
+                    }
+                } else {
+                    calmStillDur_ = 0.0;
+                    vA_ = matchGaitPhase(nA_);
+                    startBlend(prevGait == ClipId::Idle ? 0.13 : 0.11);
+                }
             }
             if (nA_ == ClipId::Idle) WA_ += dt / clips.meta(ClipId::Idle).duration;
+        } else {
+            if (isRestClip(pA_.name) || pA_.name == ClipId::GroomPaw || pA_.name == ClipId::TailChase || pA_.name == ClipId::Loading) {
+                calmStillDur_ += dt;
+                if (calmStillDur_ >= 0.30) pounceArmedUntil_ = lV_ + 850.0;
+            } else if (pA_.name == ClipId::Wake) {
+                pounceArmedUntil_ = std::max(pounceArmedUntil_, lV_ + 650.0);
+            } else {
+                calmStillDur_ = 0.0;
+            }
+            if (pA_.name != ClipId::Idle) runDur_ = 0.0;
         }
 
         double sA = 1.0;
@@ -511,23 +868,26 @@ public:
         } else if (kA_ && KA == ClipId::Roll) {
             pose = clips.eval(ClipId::Roll, 0.86);
         } else if (kA_ && isTrick(KA)) {
-            pose = clips.eval(KA, KA == ClipId::SpinFall ? 0.74 : 0.5);
+            pose = clips.eval(KA, KA == ClipId::SpinFall ? 0.74 : 0.5, q_, pA_.spinDir);
             if (KA == ClipId::Purr360) pose.root.yaw = 0.0;
         } else {
             double pt = clips.meta(KA).loop ? frac(pA_.t) : std::min(1.0, pA_.t);
-            pose = clips.eval(KA, pt, q_);
+            pose = clips.eval(KA, pt, q_, pA_.spinDir);
         }
 
         // Overlay paw swat
         if (j_.active) applyPawOverlay(pose, dt);
 
-        // Overlay yarn grab / stretch
+        // Overlay yarn grab / stretch / window-resize tug
         if (mA_.active) {
             bool close = !w_.active && std::hypot(N - t_.x, O - t_.z) < oA_ + 34.0;
             mA_.t += dt;
             mA_.g += (((mA_.on && close && KA == ClipId::Idle) ? 1.0 : 0.0) - mA_.g) * (1.0 - std::exp(-dt / 0.075));
+            mA_.tugW += (((mA_.tug && mA_.on && KA == ClipId::Idle) ? 1.0 : 0.0) - mA_.tugW) * (1.0 - std::exp(-dt / 0.08));
             if (KA == ClipId::SpinFall || (!mA_.on && mA_.g < 0.01)) {
                 mA_.active = false;
+                mA_.tug = false;
+                mA_.tugW = 0.0;
             } else {
                 CatPose sq = clips.evalStretchAt(kA_ ? 0.0 : frac(mA_.t / clips.meta(ClipId::Stretch).duration), mA_.h);
                 double Vq = mA_.g;
@@ -552,6 +912,30 @@ public:
                     blendPart(pose.leg(i).y, sq.leg(i).y, Vq);
                     blendPart(pose.leg(i).z, sq.leg(i).z, Vq);
                     blendPart(pose.leg(i).curl, sq.leg(i).curl, Vq);
+                }
+
+                // Window-resize effort overlay: focused airplane ears, energetic tail wag, rhythmic brace-and-tug!
+                double tw = mA_.tugW * Vq;
+                if (tw > 0.01 && !kA_) {
+                    double effort = clamp(std::hypot(E.first, E.second) / 360.0, 0.0, 1.0);
+                    double fwdPull = (E.first * std::sin(q_) + E.second * std::cos(q_)) / 380.0;
+                    double lean = clamp(fwdPull, -1.0, 1.0); // >0 pushing forward, <0 pulling backward
+                    double wobble = std::sin(mA_.t * 22.0) * (0.45 + 0.55 * effort);
+                    pose.pelvis.z += (-3.5 + lean * 2.5 - wobble * 1.2) * tw;
+                    pose.pelvis.y += (-2.5 + std::fabs(wobble) * 1.2) * tw;
+                    pose.chest.z  += (lean * 2.0 + wobble * 1.0) * tw;
+                    pose.chest.y  += (-1.8) * tw;
+                    pose.head.pitch += (10.0 * DEG + wobble * 3.0 * DEG) * tw;
+                    pose.head.roll  += (std::sin(mA_.t * 14.0) * 6.0 * DEG) * tw;
+                    pose.earL.pitch += (16.0 * DEG) * tw;
+                    pose.earR.pitch += (16.0 * DEG) * tw;
+                    pose.earL.splay += (18.0 * DEG) * tw;
+                    pose.earR.splay += (18.0 * DEG) * tw;
+                    pose.tail.wave  += (0.35 + 0.35 * effort) * tw;
+                    pose.tail.phase  = -mA_.t * (10.0 + 8.0 * effort);
+                    pose.tail.side  += std::sin(mA_.t * 12.0) * 18.0 * DEG * tw;
+                    pose.legBL.z    += -3.0 * tw;
+                    pose.legBR.z    += -3.0 * tw;
                 }
             }
         }
@@ -623,9 +1007,109 @@ public:
         pose.spinner.phase = frac(spin0_ + uq_);
 
         applySecondarySprings(pose, dt, H, N, O);
+
+        // 7) Taskbar edge perch overlay: relaxed dangling tail swaying gently over the taskbar ledge
+        bool wantPerch = funAnims_ && edgePerch_ && !mA_.active && !j_.active && !w_.active &&
+                         (KA == ClipId::Sit || (KA == ClipId::Idle && nA_ == ClipId::Idle && XA_ > 0.4));
+        perchW_ += ((wantPerch ? 1.0 : 0.0) - perchW_) * (1.0 - std::exp(-dt / 0.18));
+        if (perchW_ < 0.005) perchW_ = 0.0;
+        if (perchW_ > 0.0 && !kA_) {
+            perchClock_ += dt;
+            double sw = std::sin(perchClock_ * 2.1);
+            double swLag = std::sin(perchClock_ * 2.1 - 0.55);
+            pose.tail.lift     = mix(pose.tail.lift, -22.0 * DEG, perchW_);
+            pose.tail.ground   = mix(pose.tail.ground, 0.0, perchW_);
+            pose.tail.side     = mix(pose.tail.side, sw * 34.0 * DEG, perchW_);
+            pose.tail.curlSide = mix(pose.tail.curlSide, swLag * 30.0 * DEG, perchW_);
+            pose.tail.curlUp   = mix(pose.tail.curlUp, -14.0 * DEG, perchW_);
+            // Occasional curious ear flick while watching over the taskbar
+            double flick = std::pow(std::max(0.0, std::sin(perchClock_ * 1.15)), 16.0);
+            pose.earR.splay += 14.0 * DEG * flick * perchW_;
+        }
+
+        // 6) Clipboard copy (joyful hop + hold mini paper note) & Ctrl+V paste (double-paw forward toss)
+        double bonusHop = 0.0;
+        if (clipPopT_ > 0.0) {
+            clipPopT_ = std::max(0.0, clipPopT_ - dt / 0.50);
+            double uPop = 1.0 - clipPopT_;
+            double arc = std::sin(PI * uPop);
+            if (!kA_) {
+                bonusHop += 18.0 * arc;
+                pose.root.squash *= 1.0 + 0.14 * std::sin(TAU * uPop);
+                pose.earL.pitch += -18.0 * DEG * arc;
+                pose.earR.pitch += -18.0 * DEG * arc;
+                pose.earL.splay += -10.0 * DEG * arc;
+                pose.earR.splay += -10.0 * DEG * arc;
+                pose.head.pitch += -14.0 * DEG * arc;
+                pose.tail.lift  += 28.0 * DEG * arc;
+                pose.tail.wave  += 0.35 * arc;
+                pose.eyes.happy  = std::max(pose.eyes.happy, 0.75 * arc);
+            }
+        }
+        if (clipDeliverT_ > 0.0) {
+            clipDeliverT_ = std::max(0.0, clipDeliverT_ - dt / 0.38);
+            double arc = std::sin(PI * (1.0 - clipDeliverT_));
+            if (!kA_) {
+                pose.chest.z += 5.5 * arc;
+                pose.head.z  += 6.0 * arc;
+                pose.head.pitch += 10.0 * DEG * arc;
+                pose.tail.lift  += 18.0 * DEG * arc;
+                pose.eyes.happy  = std::max(pose.eyes.happy, 0.85 * arc);
+            }
+        }
+        if (clipTossT_ > 0.0) {
+            clipTossT_ += dt / 0.40;
+            if (clipTossT_ >= 1.0) {
+                clipTossT_ = 0.0;
+                clipNoteAlpha_ = 0.0;
+            } else {
+                clipNoteAlpha_ = 1.0 - ss(0.45, 1.0, clipTossT_);
+            }
+        } else if (lV_ < clipCarryUntil_) {
+            double rem = (clipCarryUntil_ - lV_) / 1000.0;
+            clipNoteAlpha_ = (rem < 0.7) ? clamp(rem / 0.7, 0.0, 1.0) : 1.0;
+        } else {
+            clipNoteAlpha_ = std::max(0.0, clipNoteAlpha_ - dt / 0.25);
+        }
+
+        // 8) Head-boop startle overlay (Issue #11): crisp 0.16s ballistic micro-hop (gravity parabola, lands fast!)
+        // followed by an unmistakable grounded Halloween-cat arched back + flattened airplane ears + puffed vertical tail + hiss!
+        if (startleT_ > 0.0) {
+            startleT_ = std::max(0.0, startleT_ - dt / 0.58);
+            double uSt = 1.0 - startleT_;
+            double hopU = clamp(uSt / 0.28, 0.0, 1.0);
+            double hopArc = (uSt < 0.28) ? (4.0 * hopU * (1.0 - hopU)) : 0.0;
+            double archEnv = ss(0.05, 0.20, uSt) * (1.0 - ss(0.72, 1.0, uSt));
+            double earEnv  = ss(0.0, 0.08, uSt)  * (1.0 - ss(0.75, 1.0, uSt));
+            double hissEnv = ss(0.04, 0.15, uSt) * (1.0 - ss(0.62, 0.90, uSt));
+            if (!kA_) {
+                bonusHop += 15.0 * hopArc;
+                pose.root.squash *= 1.0 + 0.10 * hopArc - 0.08 * ss(0.25, 0.34, uSt) * (1.0 - ss(0.34, 0.48, uSt));
+                pose.root.z   += -5.5 * archEnv;
+                pose.chest.y  += 7.5 * archEnv;
+                pose.pelvis.y += 9.0 * archEnv;
+                pose.chest.z  += -4.5 * archEnv;
+                pose.pelvis.z +=  5.5 * archEnv;
+                pose.head.y   += -6.5 * archEnv;
+                pose.head.z   += -7.0 * earEnv;
+                pose.head.pitch += -14.0 * DEG * earEnv;
+                pose.earL.pitch += 44.0 * DEG * earEnv;
+                pose.earR.pitch += 44.0 * DEG * earEnv;
+                pose.earL.splay += 48.0 * DEG * earEnv;
+                pose.earR.splay += 48.0 * DEG * earEnv;
+                pose.tail.lift   = mix(pose.tail.lift, 92.0 * DEG, earEnv);
+                pose.tail.curlUp = mix(pose.tail.curlUp, 4.0 * DEG, earEnv);
+                pose.tail.wave  += 0.32 * archEnv;
+                pose.tail.phase += uSt * 5.5 * TAU;
+                pose.eyes.open   = clamp(pose.eyes.open + 0.25 * earEnv, 0.0, 1.25);
+                pose.eyes.happy  = 0.0;
+                pose.mouth.open  = std::max(pose.mouth.open, 0.55 * hissEnv);
+            }
+        }
+
         hq_ = std::max(0.0, hq_ - dt / 0.3);
         double QV = kA_ ? 0.0 : (4.5 * ss(9.0, 15.0, std::fabs(V_)) * (KA == ClipId::Idle ? 1.0 : 0.0));
-        double hV = kA_ ? 0.0 : (oq_ + 11.0 * std::sin(PI * hq_) + QV);
+        double hV = kA_ ? 0.0 : (oq_ + 11.0 * std::sin(PI * hq_) + QV + bonusHop);
         if (hV > 0.0) {
             pose.root.y += hV;
             pose.shadow.scale *= 1.0 - 0.012 * hV;
@@ -657,6 +1141,8 @@ public:
             lastOut_.grip = {};
         }
         lastOut_.away = std::hypot(toScrX(t_.x + oA_ * std::sin(q_)) - RA_.x, toScrY(t_.z + oA_ * std::cos(q_)) - RA_.y);
+        lastOut_.clipNoteAlpha = clipNoteAlpha_;
+        lastOut_.clipNoteToss = clipTossT_;
         hasLastOut_ = true;
         return lastOut_;
     }
@@ -682,6 +1168,10 @@ private:
     static inline double softSat(double x, double lim) { return lim * std::tanh(x / lim); }
     static inline bool isTrick(ClipId c) { return c == ClipId::SpinFall || c == ClipId::Purr360; }
     static inline bool isRestClip(ClipId c) { return c == ClipId::Sit || c == ClipId::LieDown || c == ClipId::Sleep; }
+    static inline bool isFunClip(ClipId c) {
+        return c == ClipId::PounceWiggle || c == ClipId::BigStretch || c == ClipId::HeadShake ||
+               c == ClipId::GroomPaw || c == ClipId::TailChase;
+    }
 
     inline double wq(double x) const { return x / GA_; }
     inline double Bq(double y) const { return y / (GA_ * DV); }
@@ -693,15 +1183,17 @@ private:
         int kind = 0; // 0=none, 1=hard, 2=soft
         int n = 0;
         double x = 0, y = 0, len = 0;
+        double spinDir = 1.0; // +1 = screen CCW (yaw increases), -1 = screen CW (yaw decreases)
     };
 
     class ShakeDetector {
     public:
-        void reset() { S_.clear(); hasL_ = false; }
+        void reset() { S_.clear(); ring_.clear(); hasL_ = false; }
         bool add(double x, double y, double t) {
             if (!hasL_) {
                 hasL_ = true; L_ = {x, y, t};
                 k_ = {x, y, t, x, y, t, 0, 0};
+                ring_.push_back({x, y, t});
                 return false;
             }
             double GA = std::hypot(x - L_.x, y - L_.y);
@@ -710,13 +1202,21 @@ private:
                 return false;
             }
             L_ = {x, y, t};
+
+            // Maintain a lightweight rolling window for fast circle-spin dizziness detection (Issue #8)
+            ring_.push_back({x, y, t});
+            while (ring_.size() > 64 || (ring_.size() > 2 && t - ring_.front().t > 1050.0)) {
+                ring_.pop_front();
+            }
+            bool circleHit = checkCircleFast(t);
+
             k_.path += GA;
             double PA = k_.ex - k_.px, Uq = k_.ey - k_.py;
             double pq = std::hypot(PA, Uq);
-            if (pq < 4.0) { k_.ex = x; k_.ey = y; k_.et = t; k_.pathE = k_.path; return false; }
+            if (pq < 4.0) { k_.ex = x; k_.ey = y; k_.et = t; k_.pathE = k_.path; return circleHit; }
             double Pq = ((x - k_.ex) * PA + (y - k_.ey) * Uq) / pq;
-            if (Pq >= 0.0) { k_.ex = x; k_.ey = y; k_.et = t; k_.pathE = k_.path; return false; }
-            if (-Pq < std::max(5.0, 0.1 * pq)) return false;
+            if (Pq >= 0.0) { k_.ex = x; k_.ey = y; k_.et = t; k_.pathE = k_.path; return circleHit; }
+            if (-Pq < std::max(5.0, 0.1 * pq)) return circleHit;
             S_.push_back({pq, std::max(0.004, (k_.et - k_.pt) / 1000.0), k_.pathE,
                           PA / pq, Uq / pq, k_.pt, k_.et, 0.5 * (k_.ex + k_.px), 0.5 * (k_.ey + k_.py)});
             if (S_.size() > 24) S_.erase(S_.begin());
@@ -727,18 +1227,62 @@ private:
 
         ShakeResult read(double nowMs) const {
             ShakeResult res;
+            double bestRingAng = 0.0;
+            // 1) Fast circular swirl detector (spinning mouse in ~1.55+ tight fast circles triggers SpinFall!)
+            if (ring_.size() >= 10 && nowMs - ring_.back().t < 150.0) {
+                double sumAng = 0.0, pathLen = 0.0;
+                double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+                double prevDir = 0.0;
+                bool hasPrevDir = false;
+                double tFirst = ring_.back().t;
+                for (int i = static_cast<int>(ring_.size()) - 1; i > 0; --i) {
+                    const auto& b = ring_[i];
+                    const auto& a = ring_[i - 1];
+                    if (nowMs - a.t > 950.0) break;
+                    double dx = b.x - a.x, dy = b.y - a.y;
+                    double seg = std::hypot(dx, dy);
+                    if (seg < 2.0) continue;
+                    pathLen += seg;
+                    tFirst = a.t;
+                    minX = std::min({minX, a.x, b.x}); maxX = std::max({maxX, a.x, b.x});
+                    minY = std::min({minY, a.y, b.y}); maxY = std::max({maxY, a.y, b.y});
+                    double dir = std::atan2(dy, dx);
+                    if (hasPrevDir) {
+                        double da = CatPose::wrap(prevDir - dir);
+                        if (std::fabs(da) < 2.2) sumAng += da;
+                    }
+                    prevDir = dir;
+                    hasPrevDir = true;
+                    if (std::fabs(sumAng) > std::fabs(bestRingAng)) bestRingAng = sumAng;
+                    double dur = std::max(0.08, (ring_.back().t - tFirst) / 1000.0);
+                    double span = std::hypot(maxX - minX, maxY - minY);
+                    if (std::fabs(sumAng) >= 1.55 * TAU && pathLen / dur >= 520.0 && span >= 32.0 && span <= 480.0) {
+                        res.kind = 1;
+                        res.n = 4;
+                        res.x = 0.5 * (minX + maxX);
+                        res.y = 0.5 * (minY + maxY);
+                        res.len = 0.5 * span;
+                        // Screen CW circles have sumAng > 0 -> match CW cat spin (yaw decreases => spinDir = -1.0);
+                        // Screen CCW circles have sumAng < 0 -> match CCW cat spin (yaw increases => spinDir = +1.0).
+                        res.spinDir = (sumAng > 0.0) ? -1.0 : 1.0;
+                        return res;
+                    }
+                }
+            }
+
+            // 2) Responsive back-and-forth fast shake detector (relaxed angle/straightness/speed for 60Hz & curved flicks)
             std::vector<Stroke> chain;
             for (int i = static_cast<int>(S_.size()) - 1; i >= 0; --i) {
                 const auto& GA = S_[i];
-                if (GA.len < 7.0 || GA.dur > 0.6 ||
-                    GA.path / GA.len > 1.27 + (GA.len < 32.0 ? 4.5 : 1.5) / GA.len) break;
+                if (GA.len < 7.0 || GA.dur > 0.65 ||
+                    GA.path / GA.len > 1.48 + (GA.len < 32.0 ? 5.0 : 1.8) / GA.len) break;
                 if (!chain.empty()) {
                     const auto& prev = chain.back();
-                    if (GA.ux * prev.ux + GA.uy * prev.uy > -0.78 || prev.t0 - GA.t > 60.0) break;
+                    if (GA.ux * prev.ux + GA.uy * prev.uy > -0.52 || prev.t0 - GA.t > 110.0) break;
                 }
                 chain.push_back(GA);
             }
-            if (chain.empty() || nowMs - chain[0].t >= 420.0) return res;
+            if (chain.empty() || nowMs - chain[0].t >= 450.0) return res;
             res.n = static_cast<int>(chain.size());
             size_t uq = std::min<size_t>(2, chain.size());
             for (size_t i = 0; i < uq; ++i) {
@@ -751,15 +1295,22 @@ private:
                 for (size_t i = 0; i < n; ++i) { mn = std::min(mn, a[i].len); mx = std::max(mx, a[i].len); }
                 return mx > 0.0 ? mn / mx : 0.0;
             };
-            if (chain.size() >= 4) {
+            if (chain.size() >= 3) {
+                size_t cnt = std::min<size_t>(4, chain.size());
                 double sumL = 0, sumD = 0;
                 bool allFast = true;
-                for (size_t i = 0; i < 4; ++i) {
+                for (size_t i = 0; i < cnt; ++i) {
                     sumL += chain[i].len; sumD += chain[i].dur;
-                    if (chain[i].len / chain[i].dur < 420.0) allFast = false;
+                    if (chain[i].len / chain[i].dur < 320.0) allFast = false;
                 }
-                if (sumD <= 1.0 && sumL / 4.0 >= 55.0 && sumL / sumD >= 1100.0 && allFast && evenness(chain.data(), 4) >= 0.25) {
+                if (sumD <= 1.05 && sumL / cnt >= 40.0 && sumL / sumD >= 780.0 && allFast && evenness(chain.data(), cnt) >= 0.22) {
                     res.kind = 1;
+                    // If the motion has a clear circular/oval swirl trend, honor its true CW/CCW direction!
+                    if (std::fabs(bestRingAng) >= 0.65 * TAU) {
+                        res.spinDir = (bestRingAng > 0.0) ? -1.0 : 1.0;
+                    } else {
+                        res.spinDir = (chain[0].ux >= 0.0) ? -1.0 : 1.0;
+                    }
                     return res;
                 }
             }
@@ -783,8 +1334,8 @@ private:
                 bool growing = (spdRest > 0 && spd02 > 1.5 * spdRest) || (eV > 0.6 * soft[0].len && eV / RV > 1.5 * 1.25 * sumL / sumD);
                 if ((nowMs - soft.back().t0) / 1000.0 >= 0.45 &&
                     sumD / soft.size() <= 0.36 &&
-                    sumL / sumD >= 40.0 && sumL / sumD < 1100.0 &&
-                    spd02 < 1100.0 && evenness(soft.data(), 3) >= 0.3 &&
+                    sumL / sumD >= 40.0 && sumL / sumD < 780.0 &&
+                    spd02 < 780.0 && evenness(soft.data(), 3) >= 0.3 &&
                     lV < 1.1 * sumL / soft.size() && !growing) {
                     res.kind = 2;
                 }
@@ -793,9 +1344,13 @@ private:
         }
 
     private:
+        bool checkCircleFast(double nowMs) const {
+            return ring_.size() >= 10 && (nowMs - ring_.front().t >= 180.0);
+        }
         struct Stroke { double len, dur, path, ux, uy, t0, t, mx, my; };
         struct Cur { double px, py, pt, ex, ey, et, path, pathE; };
         std::vector<Stroke> S_;
+        std::deque<HistPt> ring_;
         bool hasL_ = false;
         HistPt L_{};
         Cur k_{};
@@ -909,7 +1464,7 @@ private:
     void startBlend(double dur) { dq_ = {true, dur, 0.0, true}; }
 
     void switchState(ClipId next, double blendDur, double startT = 0.0) {
-        if (isTrick(pA_.name) || pA_.name == ClipId::LieDown) {
+        if (isTrick(pA_.name) || pA_.name == ClipId::LieDown || pA_.name == ClipId::TailChase) {
             double S = Xq_[rootYawBlendIdx_];
             q_ = CatPose::wrap(q_ + S);
             g_ = CatPose::wrap(g_ + S);
@@ -924,8 +1479,9 @@ private:
     }
 
     void startDash() {
-        double dist = std::hypot(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z) - oA_;
-        w_ = {true, 0.0, clamp(dist / 0.3, 500.0, 9000.0)};
+        double dist = std::max(0.0, std::hypot(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z) - oA_);
+        double curSpd = std::min(std::hypot(l_.x, l_.z), 900.0);
+        w_ = {true, std::max(curSpd, 220.0), clamp(dist / 0.32, 650.0, 2600.0)};
     }
 
     void checkShake(double nowMs) {
@@ -935,6 +1491,7 @@ private:
             if (pA_.name == ClipId::SpinFall || mA_.active || !hA_ || nowMs < DA_) return;
             if (shakeRes_.kind == 2 && (s_ || nowMs < n_ || pA_.name == ClipId::Purr360)) return;
             pendingTrick_ = (shakeRes_.kind == 1) ? ClipId::SpinFall : ClipId::Purr360;
+            pendingSpinDir_ = (shakeRes_.kind == 1) ? shakeRes_.spinDir : 1.0;
             hA_ = false;
         }
     }
@@ -944,12 +1501,11 @@ private:
         auto toIdle = [&](double dur) { switchState(ClipId::Idle, dur); nA_ = ClipId::Idle; WA_ = 0.0; };
         if (I == ClipId::Sit || I == ClipId::Loading || I == ClipId::Roll || (I == ClipId::LieDown && pA_.t < sitAt_ + 0.12)) {
             toIdle(0.17);
-        } else if (I == ClipId::Purr360) {
+        } else if (I == ClipId::Purr360 || isFunClip(I)) {
             toIdle(0.14);
         } else if (I == ClipId::LieDown || I == ClipId::Sleep) {
-            switchState(ClipId::Wake, I == ClipId::Sleep ? 0.05 : 0.12);
+            switchState(ClipId::Wake, I == ClipId::Sleep ? 0.05 : 0.12, fast ? 0.08 : 0.0);
             pA_.full = !fast;
-            if (fast && !kA_) hq_ = 1.0;
         } else if (I == ClipId::Wake && fast && pA_.full) {
             if (pA_.t > riseAt_) toIdle(0.16);
             else pA_.full = false;
@@ -1016,8 +1572,8 @@ private:
         double S = target.x - t_.x, U = target.z - t_.z;
         double m = std::hypot(S, U); if (m < 1e-6) m = 1e-6;
         double D = std::hypot(vel.x, vel.z * FQ);
-        if (!P_ && L_ > 7.0 && D > 110.0 && eV_ == 0.0 && !Z_.active) P_ = true;
-        if (P_ && (D < 70.0 || eV_ > 0.0 || S * vel.x + U * vel.z > 0.3 * oA_ * std::hypot(vel.x, vel.z))) P_ = false;
+        if (!P_ && L_ > 7.0 && D > 110.0 && eV_ == 0.0 && !Z_.active && m < 1.25 * oA_) P_ = true;
+        if (P_ && (D < 70.0 || eV_ > 0.0 || m > 1.35 * oA_ || S * vel.x + U * vel.z > 0.3 * oA_ * std::hypot(vel.x, vel.z))) P_ = false;
         double u = mix(0.045, 0.115, ss(150.0, 420.0, D)) * (1.0 - eV_);
         double k = vel.x * u, f = vel.z * u;
         double v = std::hypot(k, f), BA = 1.6 * oA_;
@@ -1048,17 +1604,23 @@ private:
         } else if (m > oA_) {
             double x = m - oA_, gA;
             if (w_.active) {
-                w_.max = std::max(w_.max, x / 0.35);
-                w_.v = std::min({w_.v + w_.max / 0.07 * dt, w_.max, x / 0.055 + 40.0});
+                w_.max = std::min(2600.0, std::max(w_.max, x / 0.35));
+                w_.v = std::min({w_.v + std::max(w_.max / 0.09, 3600.0) * dt, w_.max, x / 0.065 + 60.0});
                 gA = std::max(0.0, x - w_.v * dt);
                 if (gA < 5.0) w_.active = false;
             } else {
-                gA = std::min(x * std::exp(-dt / 0.026), 34.0);
+                // Smooth velocity-bounded chase (eliminates hard 34-unit leash teleport on sharp turns/flicks)
+                double targetSpd = mix(720.0, 2400.0, ss(35.0, 380.0, x));
+                chaseV_ = std::min(targetSpd, chaseV_ + 6800.0 * dt);
+                double wantStep = x * (1.0 - std::exp(-dt / 0.028));
+                double maxStep = chaseV_ * dt;
+                gA = std::max(0.0, x - std::min(wantStep, maxStep));
             }
             t_.x += S / m * (x - gA);
             t_.z += U / m * (x - gA);
         } else {
             w_.active = false;
+            chaseV_ = std::max(720.0, chaseV_ * std::exp(-dt / 0.08));
         }
 
         if (!Z_.active && !w_.active) {
@@ -1369,11 +1931,13 @@ private:
     bool hA_ = true, s_ = false;
     double d_ = -1e9, DA_ = -1e9, n_ = -1e9;
     std::optional<ClipId> pendingTrick_;
+    double pendingSpinDir_ = 1.0;
 
     // Root motion
     Vec2 t_{0, 0}, l_{0, 0}, C_{0, 0};
     double q_ = HA, V_ = 0.0, r_ = 0.0, g_ = HA;
     struct { bool active = false; double v = 0, max = 0; } w_;
+    double chaseV_ = 720.0;
     double L_ = 0.0, EA_ = 0.0;
     bool P_ = false;
     struct { bool active = false; double to = 0, w = 0; } Z_;
@@ -1384,15 +1948,33 @@ private:
     double rq_ = 0.0, WA_ = 0.0, vA_ = 0.0, jq_ = 0.0, YA_ = 0.0, vq_ = 0.0, hq_ = 0.0, oq_ = 0.0, XA_ = 0.0, FA_ = 0.0;
     ClipId nA_ = ClipId::Idle;
     struct { double x = 0, y = 0; } Sq_{0, 0};
-    struct { ClipId name = ClipId::Idle; double t = 0, hx = 0, hz = 0, len = 40, farTime = 0, v = 0, sum = 0; bool hasH = false, full = false; } pA_;
+    struct { ClipId name = ClipId::Idle; double t = 0, hx = 0, hz = 0, len = 40, farTime = 0, v = 0, sum = 0, spinDir = 1.0; bool hasH = false, full = false; } pA_;
     bool mq_ = false;
     double qV_ = 0.0, uq_ = 0.0, yV_ = 0.0;
+
+    // Playful animation state & cooldowns (zero heap allocation, ~120 bytes total)
+    bool funAnims_ = true;
+    bool edgePerch_ = false;
+    bool idlePlayToggle_ = false;
+    double perchW_ = 0.0, perchClock_ = 0.0;
+    double runDur_ = 0.0, calmStillDur_ = 0.0;
+    double startleT_ = 0.0, clipPopT_ = 0.0, clipDeliverT_ = 0.0;
+    double clipNoteAlpha_ = 0.0, clipTossT_ = 0.0;
+    bool hasPrevPtr_ = false;
+    double prevPtrX_ = 0.0, prevPtrY_ = 0.0, prevHeadDist_ = 1e9, headAimHold_ = 0.0;
+    double pounceArmedUntil_ = -1e9;
+    double clickTimes_[3]{0.0, 0.0, 0.0};
+    int clickIdx_ = 0;
+    double clipCarryUntil_ = -1e9;
+    double nextTripleMeowMs_ = -1e9, nextWakeMeowMs_ = -1e9;
+    double nextPounceMs_ = -1e9, nextBigStretchMs_ = -1e9, nextHeadShakeMs_ = -1e9;
+    double nextIdlePlayMs_ = -1e9, nextStartleMs_ = -1e9, nextClipPopMs_ = -1e9, nextClipPasteMs_ = -1e9;
 
     struct { bool active = false; PawSide side = PawSide::Left; double t = 0, hx = 0, hz = 0, mv = 0, cx = 0, cz = 0; bool hit = false, hasH = false, hasMv = false, chained = false; } j_;
     std::vector<PawSide> xA_, eA_;
     bool hasQueuedDashPress_ = false;
     struct { bool active = false; double t = 0, clock = 0, loud = 1, to = 1; } tq_;
-    struct { bool active = false, on = false; double g = 0, h = 0, dy = 0, off = 0, t = 0, until = 1e30, x = 0, z = 0; } mA_;
+    struct { bool active = false, on = false, tug = false; double g = 0, tugW = 0, h = 0, dy = 0, off = 0, t = 0, until = 1e30, x = 0, z = 0; } mA_;
     struct { double d = 0, dir = 1, rate = 0, until = -1e9, demo = -1e9; } bA_;
 
     // Pose transition blender

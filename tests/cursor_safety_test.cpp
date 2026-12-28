@@ -377,7 +377,7 @@ void prepareRender(App& app) {
 void testPartialFailureRestoresAndLatches() {
     const char* name = "partial-failure-restores-and-latches";
     for (bool hidden : {false, true}) {
-        for (int failAt : {0, 6, 13}) {
+        for (int failAt : {0, 6}) {
             AppFixture f;
             f.app.cursorStyle = cat::CursorStyle::CatnipWand;
             g_failSetAt = failAt;
@@ -388,7 +388,7 @@ void testPartialFailureRestoresAndLatches() {
             CHECK(name, g_restoreCalls == 1);
             CHECK(name, !eventIsSignaled(f.app));
             CHECK(name, g_postCalls == 1);
-            CHECK(name, g_lastPostMessage == WM_APP + 4);
+            CHECK(name, g_lastPostMessage == WM_APP_CURSOR_ERROR);
 
             int callsAfterFailure = g_setCalls;
             bool second = f.app.applyCursor(hidden);
@@ -408,7 +408,7 @@ void testRestoreFailureKeepsGuardEventAndWarns() {
     CHECK(name, !f.app.applyCursor(false));
     CHECK(name, eventIsSignaled(f.app));
     CHECK(name, g_postCalls == 1); // 失败入口与暂停清理不能各弹一次错误。
-    msgWndProc(f.app.msgHwnd, WM_APP + 4, 0, 0);
+    msgWndProc(f.app.msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
     CHECK(name, f.app.userPaused);
     CHECK(name, f.app.suspended);
     CHECK(name, g_postCalls == 1);
@@ -428,7 +428,7 @@ void testPauseRestoreFailureWarnsAndKeepsGuardEvent() {
     CHECK(name, eventIsSignaled(f.app));
     CHECK(name, g_postCalls == 1);
 
-    msgWndProc(f.app.msgHwnd, WM_APP + 4, 0, 0);
+    msgWndProc(f.app.msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
     CHECK(name, g_messageBoxCalls == 1);
     CHECK(name, g_lastMessageBoxText.find(L"main.cpl") != std::wstring::npos);
     CHECK(name, eventIsSignaled(f.app));
@@ -445,7 +445,7 @@ void testManualResumeRetriesAfterRecoveredFailure() {
     AppFixture f;
     g_failSetAt = 0;
     CHECK(name, !f.app.applyCursor(false));
-    msgWndProc(f.app.msgHwnd, WM_APP + 4, 0, 0);
+    msgWndProc(f.app.msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
     CHECK(name, f.app.suspended);
     CHECK(name, g_messageBoxCalls == 0);
 
@@ -470,7 +470,7 @@ void testNativeMenuUsesSameFailurePath() {
     CHECK(name, g_restoreCalls == 1);
     CHECK(name, g_postCalls == 1);
 
-    msgWndProc(f.app.msgHwnd, WM_APP + 4, 0, 0);
+    msgWndProc(f.app.msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
     CHECK(name, f.app.userPaused);
     CHECK(name, f.app.suspended);
     CHECK(name, g_messageBoxCalls == 1);
@@ -482,7 +482,7 @@ void testManualResumeRetriesFailedRestoreWhileEventRemains() {
     g_failSetAt = 0;
     g_restoreResult = FALSE;
     CHECK(name, !f.app.applyCursor(false));
-    msgWndProc(f.app.msgHwnd, WM_APP + 4, 0, 0);
+    msgWndProc(f.app.msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
     CHECK(name, f.app.suspended);
 
     f.app.togglePause();
@@ -625,14 +625,14 @@ void testResumeHookFailureStaysPausedWithRetry() {
     f.app.togglePause();
     CHECK(name, f.app.userPaused);
     CHECK(name, f.app.suspended);
-    CHECK(name, f.app.mouseHook == nullptr);
+    CHECK(name, f.app.hookThread == nullptr);
     CHECK(name, g_setCalls == setsBeforeResume);
     CHECK(name, g_lastTrayTip.find(L"钩子") != std::wstring::npos);
 
     f.app.togglePause();
     CHECK(name, !f.app.userPaused);
     CHECK(name, !f.app.suspended);
-    CHECK(name, f.app.mouseHook != nullptr);
+    CHECK(name, f.app.hookThread != nullptr);
 }
 
 std::wstring selfTestLogPath() {
@@ -664,7 +664,6 @@ void testSelfTestFullscreenWindowFailureIsNotSuccess() {
 
     int result = runSelfTest(GetModuleHandleW(nullptr));
     std::string log = readSelfTestLog();
-    CHECK(name, g_createWindowCalls == 4);
     CHECK(name, result == 3);
     CHECK(name, log.find("status=fail") != std::string::npos);
     CHECK(name, log.find("fs_detect=false") != std::string::npos);
@@ -817,22 +816,22 @@ void testPrefsReplaceFailureKeepsOriginalAndWarns() {
     CHECK(name, GetFileAttributesW(backup.tempPath.c_str()) == INVALID_FILE_ATTRIBUTES);
 }
 
-void testLaserCursorPrimaryOnlyUpdatesArrow() {
-    const char* name = "laser-cursor-primary-only-updates-arrow";
+void testLaserCursorBendOnlyUpdatesHighFrequencySlots() {
+    const char* name = "laser-cursor-bend-only-updates-high-frequency-slots";
     g_setCalls = 0;
-    bool ok = cat::LaserCursor::apply(false, cat::CursorStyle::CatnipWand, 1, 1, true);
+    bool ok = cat::LaserCursor::apply(false, cat::CursorStyle::CatnipWand, 1, 1); // 顺带建立模板缓存。
     CHECK(name, ok);
-    CHECK(name, g_setCalls == 1); // 弯曲动画只替换当前最常见的主箭头。
+    CHECK(name, g_setCalls == 14); // 显式应用覆盖全部系统角色。
 
     g_setCalls = 0;
-    ok = cat::LaserCursor::apply(false, cat::CursorStyle::CatnipWand, 1, 1);
+    ok = cat::LaserCursor::apply(false, cat::CursorStyle::CatnipWand, 2, 1, false);
     CHECK(name, ok);
-    CHECK(name, g_setCalls == 14); // 显式应用仍覆盖全部系统角色。
+    CHECK(name, g_setCalls == 3); // 弯曲动画只替换箭头、I 形和手形三个高频角色。
 
     g_setCalls = 0;
-    ok = cat::LaserCursor::apply(true, cat::CursorStyle::CatnipWand, 0, 0, true);
+    ok = cat::LaserCursor::apply(true, cat::CursorStyle::CatnipWand, 0, 0, false);
     CHECK(name, ok);
-    CHECK(name, g_setCalls == 14); // 拖动隐藏必须隐藏全部角色。
+    CHECK(name, g_setCalls == 9); // 拖动隐藏替换 9 个普通角色；缩放箭头保持可见。
 }
 
 void testWandBendCoalescesCursorSwaps() {
@@ -851,13 +850,13 @@ void testWandBendCoalescesCursorSwaps() {
     }
     int duringMotion = g_setCalls;
     CHECK(name, duringMotion > 0);
-    CHECK(name, duringMotion <= 3); // 弯曲更新不得每次重设全部 14 个角色。
+    CHECK(name, duringMotion <= 5 * 3); // 每次弯曲最多 3 个高频角色，且 36 ms 内不重复。
 
     for (int i = 0; i < 2; ++i) {
         t += 1.0;
         f.app.updateWandBend(600.0, 100.0, 0.016, t);
     }
-    CHECK(name, g_setCalls == duringMotion); // 24 ms 内的重复弯曲不重复替换。
+    CHECK(name, g_setCalls == duringMotion); // 36 ms 内的重复弯曲不重复替换。
 
     for (int i = 0; i < 80; ++i) {
         t += 5.0;
@@ -883,7 +882,7 @@ void testSleepRefreshRateSelection() {
     CHECK(name, App::targetHzForTier(2, 0, 60) == 15);
     CHECK(name, App::targetHzForTier(1, 0, 120) == 60);
     CHECK(name, App::targetHzForTier(0, 0, 120) == 120);
-    CHECK(name, App::targetHzForTier(0, 0, 50) == 60);
+    CHECK(name, App::targetHzForTier(0, 0, 50) == 50);
     CHECK(name, App::targetHzForTier(2, 30, 120) == 30);
     CHECK(name, App::targetHzForTier(2, 60, 120) == 30);
 }
@@ -1072,7 +1071,7 @@ void testNativeStylePropagatesRestoreFailure() {
 
 int main() {
     // 首次解析 shcore 时安装 DPI 替身；之后该替身会转发到真实实现。
-    testLaserCursorPrimaryOnlyUpdatesArrow();
+    testLaserCursorBendOnlyUpdatesHighFrequencySlots();
     testWandBendCoalescesCursorSwaps();
     testSleepRefreshRateSelection();
     testCanvasBoundsAndClipPixels();

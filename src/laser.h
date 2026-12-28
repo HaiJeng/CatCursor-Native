@@ -10,24 +10,41 @@
 namespace cat {
 
 enum class CursorStyle : int {
-    CatnipWand   = 0, // 绿色逗猫棒（支持随鼠标移动 2D 弹性弯曲晃动）
-    SystemNative = 1  // 保留系统原指针
+    CatnipWand       = 0, // 绿色逗猫棒（随鼠标移动弹性弯曲）
+    SystemNative     = 1, // 保留系统原指针
+    CatnipWandStatic = 2, // 绿色逗猫棒（静态零切换开销）
+    LaserDot         = 3  // 小红点激光笔（经典发光红点）
 };
 
-// Pure Win32 + software AA green wire cat teaser wand cursor with 2D elastic spring-bend cache.
-// Zero GDI+, zero VRAM, zero registry writes, zero per-frame bitmap re-rasterization once cached.
-// Click hotspot stays pixel-locked at the upper-left fluffy tip across all bend states!
+// Pure Win32 + software AA cat cursor bank:
+// - Green wire cat teaser wand (2D elastic spring-bend or static)
+// - Classic red laser pointer dot (compact, won't block tab close buttons)
+// - Matching flat-sticker resize arrows (NWSE/NESW/WE/NS/ALL) so window borders stay crisp & easy to grab!
 class LaserCursor {
 public:
-    static constexpr std::array<DWORD, 14> CURSOR_IDS = {
+    // Regular interactive cursor slots replaced with the cat wand or laser dot
+    static constexpr std::array<DWORD, 9> NORMAL_CURSOR_IDS = {
         32512, 32513, 32514, 32515, 32516,
-        32642, 32643, 32644, 32645, 32646,
         32648, 32649, 32650, 32651
     };
 
-    // Quantized 2D bend grid: qx in [-4..+4] (9 levels), qy in [-2..+2] (5 levels) -> 45 states max (~400 KB)
-    static constexpr int QX_HALF = 4;
-    static constexpr int QY_HALF = 2;
+    // Window resize & move cursor slots kept as distinct directional sticker arrows (center-locked hotspot!)
+    static constexpr std::array<DWORD, 5> RESIZE_CURSOR_IDS = {
+        32642, // OCR_SIZENWSE (NW-SE)
+        32643, // OCR_SIZENESW (NE-SW)
+        32644, // OCR_SIZEWE   (W-E)
+        32645, // OCR_SIZENS   (N-S)
+        32646  // OCR_SIZEALL  (4-way move)
+    };
+
+    // High-frequency cursors updated during live wand bending (arrow, I-beam, hand -> cuts 78.6% SetSystemCursor calls)
+    static constexpr std::array<DWORD, 3> BEND_CURSOR_IDS = {
+        32512, 32513, 32649
+    };
+
+    // Quantized 2D bend grid: qx in [-3..+3] (7 levels), qy in [-1..+1] (3 levels) -> 21 states max (~190 KB)
+    static constexpr int QX_HALF = 3;
+    static constexpr int QY_HALF = 1;
     static constexpr int QX_CNT  = QX_HALF * 2 + 1;
     static constexpr int QY_CNT  = QY_HALF * 2 + 1;
 
@@ -259,47 +276,213 @@ public:
         c.restore();
     }
 
-    // Lazily cached hardware cursor bank so repeated bend states cost ZERO re-rasterization
+    // Compact glowing red laser dot (center hotspot at 16,16; ~9.5 DIP halo so tab close buttons stay unobstructed)
+    static void drawLaserDot(Canvas2D& c, double ox, double oy, double unitScale) {
+        c.save();
+        c.translate(ox, oy);
+        c.scale(unitScale, unitScale);
+        constexpr double cx = 16.0, cy = 16.0;
+
+        // Soft outer laser glow
+        c.setFillStyle(RGBA{255, 36, 36, 42});
+        c.beginPath(); c.arc(cx, cy, 6.2, 0.0, TAU); c.fill();
+
+        c.setFillStyle(RGBA{255, 28, 28, 92});
+        c.beginPath(); c.arc(cx, cy, 4.4, 0.0, TAU); c.fill();
+
+        // Crisp subtle warm-white sticker ring so the dot pops on dark red/black backgrounds too
+        c.setFillStyle(RGBA::fromHex(0xFFF5F5, 220));
+        c.beginPath(); c.arc(cx, cy, 3.25, 0.0, TAU); c.fill();
+
+        // Vivid laser core
+        c.setFillStyle(RGBA::fromHex(0xFF1F2A));
+        c.beginPath(); c.arc(cx, cy, 2.55, 0.0, TAU); c.fill();
+
+        // Tiny hot specular pinpoint
+        c.setFillStyle(RGBA::fromHex(0xFFD9DB));
+        c.beginPath(); c.arc(cx - 0.65, cy - 0.65, 0.92, 0.0, TAU); c.fill();
+
+        c.restore();
+    }
+
+    // Flat-sticker directional window resize / move cursor (kind: 0=NWSE, 1=NESW, 2=WE, 3=NS, 4=ALL).
+    // Hotspot is pixel-locked at exact center (16, 16) so 1px window borders are effortless to grab!
+    static void drawResizeArrow(Canvas2D& c, double ox, double oy, double unitScale, int kind, bool laserRed) {
+        c.save();
+        c.translate(ox, oy);
+        c.scale(unitScale, unitScale);
+        c.translate(16.0, 16.0);
+
+        auto traceBiArrow = [&](double angleRad, double halfLen, double headLen, double headW) {
+            double ca = std::cos(angleRad), sa = std::sin(angleRad);
+            auto pt = [&](double lx, double ly) -> std::pair<double, double> {
+                return {lx * ca - ly * sa, lx * sa + ly * ca};
+            };
+            // Shaft
+            auto [s0x, s0y] = pt(-(halfLen - headLen * 0.65), 0.0);
+            auto [s1x, s1y] = pt(+(halfLen - headLen * 0.65), 0.0);
+            c.beginPath();
+            c.moveTo(s0x, s0y);
+            c.lineTo(s1x, s1y);
+            c.stroke();
+
+            // Both arrowheads
+            for (double sgn : {-1.0, 1.0}) {
+                auto [tx, ty] = pt(sgn * halfLen, 0.0);
+                auto [b1x, b1y] = pt(sgn * (halfLen - headLen), -headW);
+                auto [b2x, b2y] = pt(sgn * (halfLen - headLen), +headW);
+                c.beginPath();
+                c.moveTo(tx, ty);
+                c.lineTo(b1x, b1y);
+                c.lineTo(b2x, b2y);
+                c.closePath();
+                c.fill();
+                c.stroke();
+            }
+        };
+
+        auto paintShape = [&](double shaftW, double outlineExtra) {
+            c.setLineWidth(shaftW);
+            if (kind == 4) {
+                traceBiArrow(0.0, 9.2 + outlineExtra * 0.35, 3.6, 2.7 + outlineExtra * 0.25);
+                traceBiArrow(PI * 0.5, 9.2 + outlineExtra * 0.35, 3.6, 2.7 + outlineExtra * 0.25);
+            } else {
+                double ang = (kind == 0) ? (45.0 * DEG)
+                           : (kind == 1) ? (-45.0 * DEG)
+                           : (kind == 2) ? 0.0
+                                         : (90.0 * DEG);
+                traceBiArrow(ang, 9.4 + outlineExtra * 0.35, 4.1, 3.1 + outlineExtra * 0.25);
+            }
+        };
+
+        // 1. Subtle drop shadow
+        c.save();
+        c.translate(0.45, 0.65);
+        c.setFillStyle(RGBA{0, 0, 0, 44});
+        c.setStrokeStyle(RGBA{0, 0, 0, 44});
+        paintShape(3.5, 1.3);
+        c.restore();
+
+        // 2. Warm off-white sticker outline (#F6F6F3 — matches cat & wand!)
+        const RGBA sticker = RGBA::fromHex(0xF6F6F3);
+        c.setFillStyle(sticker);
+        c.setStrokeStyle(sticker);
+        paintShape(3.3, 1.15);
+
+        // 3. Vibrant fill matching active cursor theme (green wand or red laser dot)
+        const RGBA mainCol = laserRed ? RGBA::fromHex(0xE82D35) : RGBA::fromHex(0x189E43);
+        const RGBA hiCol   = laserRed ? RGBA::fromHex(0xFF8C90) : RGBA::fromHex(0x63DB85);
+        c.setFillStyle(mainCol);
+        c.setStrokeStyle(mainCol);
+        paintShape(1.55, 0.0);
+
+        // 4. Tiny center dot highlight so the exact border-grab point is unmistakable
+        c.setFillStyle(hiCol);
+        c.beginPath();
+        c.arc(0.0, 0.0, 1.05, 0.0, TAU);
+        c.fill();
+
+        c.restore();
+    }
+
+    static int cursorSizeForDpi(double dpiScale) {
+        using GetSystemMetricsForDpiFn = int(WINAPI*)(int, UINT);
+        static GetSystemMetricsForDpiFn fn = []() -> GetSystemMetricsForDpiFn {
+            HMODULE h = GetModuleHandleW(L"user32.dll");
+            return h ? reinterpret_cast<GetSystemMetricsForDpiFn>(GetProcAddress(h, "GetSystemMetricsForDpi")) : nullptr;
+        }();
+        int sz = 0;
+        if (fn && dpiScale > 0.0) {
+            UINT dpi = static_cast<UINT>(std::clamp(std::lround(dpiScale * 96.0), 96L, 480L));
+            sz = fn(SM_CXCURSOR, dpi);
+        }
+        if (sz <= 0) {
+            sz = GetSystemMetrics(SM_CXCURSOR);
+            if (dpiScale > 1.05 && sz <= 32) {
+                sz = static_cast<int>(std::lround(32.0 * dpiScale));
+            }
+        }
+        return std::max(32, sz);
+    }
+
+    // Lazily cached hardware cursor bank so repeated bend states cost ZERO re-rasterization.
+    // fullSync=true updates the 9 regular slots + 5 directional sticker resize slots;
+    // fullSync=false updates only the 3 active slots for smooth wand sway.
+    // Window resize slots are NEVER hidden (even when hiding the normal cursor during yarn dragging).
     static bool apply(bool hidden, CursorStyle style = CursorStyle::CatnipWand, int qx = 0, int qy = 0,
-                      bool primaryOnly = false) {
+                      bool fullSync = true, double dpiScale = 1.0) {
         if (style == CursorStyle::SystemNative) {
             return restore();
         }
-        if (hidden) primaryOnly = false; // 拖动隐藏必须覆盖所有系统角色。
-        int size = std::max(32, GetSystemMetrics(SM_CXCURSOR));
+        int size = cursorSizeForDpi(dpiScale);
         if (size != cache().size) {
             cleanupCache();
             cache().size = size;
+            fullSync = true; // DPI/cursor size changed: refresh all cursor slots cleanly
         }
 
         HICON tmpl = nullptr;
         if (hidden) {
             if (!cache().hiddenTmpl) {
-                cache().hiddenTmpl = createTemplate(size, true, 0.0, 0.0);
+                cache().hiddenTmpl = createWandTemplate(size, true, 0.0, 0.0);
             }
             tmpl = cache().hiddenTmpl;
+        } else if (style == CursorStyle::LaserDot) {
+            if (!cache().laserTmpl) {
+                cache().laserTmpl = createLaserTemplate(size);
+            }
+            tmpl = cache().laserTmpl;
         } else {
+            if (style == CursorStyle::CatnipWandStatic) {
+                qx = 0;
+                qy = 0;
+            }
             qx = std::clamp(qx, -QX_HALF, QX_HALF);
             qy = std::clamp(qy, -QY_HALF, QY_HALF);
             int idx = (qy + QY_HALF) * QX_CNT + (qx + QX_HALF);
             if (!cache().bendTmpl[idx]) {
                 double bx = static_cast<double>(qx) / QX_HALF;
                 double by = static_cast<double>(qy) / QY_HALF;
-                cache().bendTmpl[idx] = createTemplate(size, false, bx, by);
+                cache().bendTmpl[idx] = createWandTemplate(size, false, bx, by);
             }
             tmpl = cache().bendTmpl[idx];
         }
         if (!tmpl) return false;
 
-        bool ok = true;
-        for (DWORD id : CURSOR_IDS) {
-            if (primaryOnly && id != CURSOR_IDS[0]) continue;
-            HICON copy = CopyIcon(tmpl);
-            if (!copy || !SetSystemCursor(static_cast<HCURSOR>(copy), id)) {
-                if (copy) DestroyIcon(copy);
-                ok = false;
-                break;
+        auto replaceIds = [&](HICON icon, const DWORD* ids, size_t count) {
+            bool ok = true;
+            for (size_t i = 0; i < count; ++i) {
+                HICON copy = CopyIcon(icon);
+                if (!copy || !SetSystemCursor(static_cast<HCURSOR>(copy), ids[i])) {
+                    if (copy) DestroyIcon(copy);
+                    ok = false;
+                    break;
+                }
             }
+            return ok;
+        };
+
+        bool ok = true;
+        if (fullSync || hidden || style == CursorStyle::CatnipWandStatic || style == CursorStyle::LaserDot) {
+            ok = replaceIds(tmpl, NORMAL_CURSOR_IDS.data(), NORMAL_CURSOR_IDS.size());
+            // Sync the 5 directional resize arrows on full sync (skip while hidden so resize arrows remain visible)
+            if (ok && !hidden) {
+                int theme = (style == CursorStyle::LaserDot) ? 1 : 0;
+                for (int k = 0; k < 5; ++k) {
+                    if (!cache().resizeTmpl[theme][k]) {
+                        cache().resizeTmpl[theme][k] = createResizeTemplate(size, k, theme == 1);
+                    }
+                    HICON rt = cache().resizeTmpl[theme][k];
+                    if (rt) {
+                        HICON copy = CopyIcon(rt);
+                        if (!copy || !SetSystemCursor(static_cast<HCURSOR>(copy), RESIZE_CURSOR_IDS[k])) {
+                            if (copy) DestroyIcon(copy);
+                        }
+                    }
+                }
+            }
+        } else {
+            ok = replaceIds(tmpl, BEND_CURSOR_IDS.data(), BEND_CURSOR_IDS.size());
         }
         return ok;
     }
@@ -307,8 +490,14 @@ public:
     static void cleanupCache() {
         auto& ca = cache();
         if (ca.hiddenTmpl) { DestroyIcon(ca.hiddenTmpl); ca.hiddenTmpl = nullptr; }
+        if (ca.laserTmpl)  { DestroyIcon(ca.laserTmpl);  ca.laserTmpl  = nullptr; }
         for (auto& h : ca.bendTmpl) {
             if (h) { DestroyIcon(h); h = nullptr; }
+        }
+        for (auto& row : ca.resizeTmpl) {
+            for (auto& h : row) {
+                if (h) { DestroyIcon(h); h = nullptr; }
+            }
         }
         ca.size = 0;
     }
@@ -317,7 +506,9 @@ private:
     struct CursorBank {
         int size = 0;
         HICON hiddenTmpl = nullptr;
+        HICON laserTmpl = nullptr;
         std::array<HICON, QX_CNT * QY_CNT> bendTmpl{};
+        std::array<std::array<HICON, 5>, 2> resizeTmpl{}; // [0=green wand, 1=red laser][NWSE,NESW,WE,NS,ALL]
     };
 
     static CursorBank& cache() {
@@ -325,7 +516,8 @@ private:
         return bank;
     }
 
-    static HICON createTemplate(int size, bool hidden, double bx, double by) {
+    template <typename DrawFn>
+    static HICON createBitmapCursor(int size, bool hidden, double hotXNorm, double hotYNorm, DrawFn&& drawFn) {
         double unitScale = static_cast<double>(size) / 32.0;
 
         BITMAPV5HEADER bi{};
@@ -353,7 +545,7 @@ private:
         if (!hidden) {
             Canvas2D canvas;
             canvas.resize(size, size, static_cast<uint32_t*>(bits));
-            drawCatnipWand(canvas, 0.0, 0.0, unitScale, bx, by);
+            drawFn(canvas, unitScale);
 
             // Convert premultiplied BGRA to straight BGRA expected by Windows cursor alpha channel
             auto* px = static_cast<uint32_t*>(bits);
@@ -377,8 +569,8 @@ private:
             return nullptr;
         }
 
-        DWORD hotX = static_cast<DWORD>(std::clamp(static_cast<int>(std::lround(HOT_X * unitScale)), 0, size - 1));
-        DWORD hotY = static_cast<DWORD>(std::clamp(static_cast<int>(std::lround(HOT_Y * unitScale)), 0, size - 1));
+        DWORD hotX = static_cast<DWORD>(std::clamp(static_cast<int>(std::lround(hotXNorm * unitScale)), 0, size - 1));
+        DWORD hotY = static_cast<DWORD>(std::clamp(static_cast<int>(std::lround(hotYNorm * unitScale)), 0, size - 1));
         ICONINFO info{};
         info.fIcon = FALSE;
         info.xHotspot = hotX;
@@ -390,6 +582,24 @@ private:
         DeleteObject(hMask);
         DeleteObject(hColor);
         return tmpl;
+    }
+
+    static HICON createWandTemplate(int size, bool hidden, double bx, double by) {
+        return createBitmapCursor(size, hidden, HOT_X, HOT_Y, [&](Canvas2D& c, double sc) {
+            drawCatnipWand(c, 0.0, 0.0, sc, bx, by);
+        });
+    }
+
+    static HICON createLaserTemplate(int size) {
+        return createBitmapCursor(size, false, 16.0, 16.0, [&](Canvas2D& c, double sc) {
+            drawLaserDot(c, 0.0, 0.0, sc);
+        });
+    }
+
+    static HICON createResizeTemplate(int size, int kind, bool laserRed) {
+        return createBitmapCursor(size, false, 16.0, 16.0, [&](Canvas2D& c, double sc) {
+            drawResizeArrow(c, 0.0, 0.0, sc, kind, laserRed);
+        });
     }
 };
 

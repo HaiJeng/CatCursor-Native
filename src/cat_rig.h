@@ -38,6 +38,7 @@ public:
         bool outline = true;
         bool rim = true;
         bool fx = true;
+        bool showPawPads = true;    // user toggleable 3D pink paw pads
         double clipNoteAlpha = 0.0; // >0: cat holds a tiny sticker paper note in mouth (Ctrl+C)
         double clipNoteToss = 0.0;  // 0..1: tossing note forward on Ctrl+V paste
     };
@@ -132,6 +133,7 @@ public:
             RenderPerfScope scope(perf, PerfStage::Face);
             drawFace(ctx, rig, Q, pal, G, hi);
         }
+        if (opts.showPawPads) drawPawPads(ctx, rig, Q, pal);
         if (opts.rim) {
             RenderPerfScope scope(perf, PerfStage::Rim);
             drawRim(ctx, G, rig, pal);
@@ -153,6 +155,55 @@ public:
         ctx.restore();
     }
 
+    // Dainty soft-pink blossom pawprint (梅花爪印) with crisp separated beans that read clearly
+    // on both light and dark screens. Drawn at full internal alpha; callers fade via window alpha.
+    static void drawPawprint(Canvas2D& ctx, double cx, double cy, double angle, double scale) {
+        double r = 6.8 * std::clamp(scale, 0.45, 1.45);
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(angle);
+        ctx.scale(1.0, 0.88); // subtle isometric ground foreshortening matching the cat's 22 deg view
+
+        auto traceMainPad = [&]() {
+            double rx = 0.54 * r;
+            double ry = 0.42 * r;
+            double oy = 0.32 * r;
+            ctx.beginPath();
+            ctx.moveTo(0.0, oy - ry * 0.92);
+            ctx.bezierCurveTo( rx * 0.72, oy - ry * 0.90,  rx * 1.15, oy - ry * 0.05,  rx * 0.88, oy + ry * 0.62);
+            ctx.bezierCurveTo( rx * 0.62, oy + ry * 1.14,  rx * 0.18, oy + ry * 0.92,  0.0,       oy + ry * 0.70);
+            ctx.bezierCurveTo(-rx * 0.18, oy + ry * 0.92, -rx * 0.62, oy + ry * 1.14, -rx * 0.88, oy + ry * 0.62);
+            ctx.bezierCurveTo(-rx * 1.15, oy - ry * 0.05, -rx * 0.72, oy - ry * 0.90,  0.0,       oy - ry * 0.92);
+            ctx.closePath();
+        };
+
+        struct ToeSpec { double x, y, rx, ry, rot; };
+        const ToeSpec toes[4] = {
+            {-0.70 * r, -0.14 * r, 0.20 * r, 0.26 * r, -0.44},
+            {-0.26 * r, -0.58 * r, 0.21 * r, 0.28 * r, -0.14},
+            { 0.26 * r, -0.58 * r, 0.21 * r, 0.28 * r,  0.14},
+            { 0.70 * r, -0.14 * r, 0.20 * r, 0.26 * r,  0.44},
+        };
+
+        // Crisp luminous sakura pink beans (zero muddy halo so toes stay cleanly separated on dark & light screens!)
+        ctx.setFillStyle(RGBA::fromHex(0xF79BB0));
+        traceMainPad();
+        ctx.fill();
+        for (const auto& t : toes) {
+            ctx.beginPath();
+            ctx.ellipse(t.x, t.y, t.rx, t.ry, t.rot, 0.0, TAU);
+            ctx.fill();
+        }
+
+        // Gentle warm-rose center tint on the main cushion for soft plush depth
+        ctx.setFillStyle(RGBA::fromFloatAlpha(228, 124, 150, 0.34));
+        ctx.beginPath();
+        ctx.ellipse(0.0, 0.38 * r, 0.28 * r, 0.19 * r, 0.0, 0.0, TAU);
+        ctx.fill();
+
+        ctx.restore();
+    }
+
 private:
     struct Vec3 {
         double x = 0, y = 0, z = 0;
@@ -163,7 +214,7 @@ private:
     };
 
     struct CoatPalette {
-        RGBA fur, rim, eye, lid, mouth, stripe;
+        RGBA fur, rim, eye, lid, mouth, stripe, pad;
         bool hasPupil;
         RGBA pupil;
         bool hasStripe;
@@ -180,6 +231,7 @@ private:
         RGBA::fromHex(0x050505), RGBA::fromHex(0x414141),
         RGBA::fromHex(0xEAB73C), RGBA::fromHex(0xEAB73C),
         RGBA::fromHex(0xA32A38), RGBA::fromHex(0x000000),
+        RGBA::fromHex(0xEC93A8), // warm dusty-rose beans on pitch-black fur
         false, RGBA::fromHex(0x000000), false,
         {255, 255, 255}, {62, 62, 62}
     };
@@ -187,6 +239,7 @@ private:
         RGBA::fromHex(0xEE8E35), RGBA::fromHex(0xB4520F),
         RGBA::fromHex(0xFFF3D6), RGBA::fromHex(0x4A1F06),
         RGBA::fromHex(0x6B1420), RGBA::fromHex(0xC55F14),
+        RGBA::fromHex(0xFFD0DC), // bright pastel sakura-pink beans that pop cleanly on warm orange fur!
         true, RGBA::fromHex(0x1D0D04), true,
         {255, 255, 255}, {190, 92, 20}
     };
@@ -194,6 +247,7 @@ private:
         RGBA::fromHex(0xEBE5D9), RGBA::fromHex(0xABA193),
         RGBA::fromHex(0xEAB73C), RGBA::fromHex(0x3B281C),
         RGBA::fromHex(0x7A1E2A), RGBA::fromHex(0xEE8E35),
+        RGBA::fromHex(0xF48FA6), // crisp sakura-pink beans on creamy-white mittens
         true, RGBA::fromHex(0x1D0D04), false,
         {255, 255, 255}, {140, 102, 68}
     };
@@ -202,6 +256,7 @@ private:
         RGBA::fromHex(0xEBE5D9), RGBA::fromHex(0x9B8D7E),
         RGBA::fromHex(0xC9D97A), RGBA::fromHex(0x382A21),
         RGBA::fromHex(0x7A1E2A), RGBA::fromHex(0x4C3A2E),
+        RGBA::fromHex(0xF48FA6), // crisp sakura-pink beans on creamy-white mittens
         true, RGBA::fromHex(0x1D1612), false,
         {255, 255, 255}, {122, 100, 82}
     };
@@ -391,7 +446,7 @@ private:
 
         Vec3 p{-a.x * e, 1.0 - e, -a.z * e};
         p = nrm(add(p, X, -dot(p, X)), {0, 1, 0});
-        double T = clamp(1.5 + (28.0 - A) * 0.35, -2.0, 7.0);
+        double T = clamp(1.5 + (28.0 - A) * 0.35, -2.0, 7.0) + Q.spineBend;
         Vec3 R = add(lerpV(F, J, 0.5), p, T);
         double iA = 8.0 - std::min(y.pt(F).y - Q.root.y, y.pt(J).y - Q.root.y);
         y.lift = std::max(0.0, iA);
@@ -1668,6 +1723,85 @@ private:
         ctx.fill();
     }
 
+    // Classic Calico "八字开脸" 3D spherical-cap head mesh:
+    // Left hemisphere (lon >= 0) = warm orange seamlessly joining the orange left ear;
+    // Right hemisphere (lon < 0) = ink-charcoal seamlessly joining the black right ear.
+    // Clamps horizon-crossing vertices directly onto the silhouette rim (dot(v, head.q) == 0)
+    // and never under-paints orange beneath the black ear, eliminating orange ear-base fringes,
+    // disconnected floating ovals, and black-ball face occlusion from all 360 degrees!
+    static void drawCalicoHead(Canvas2D& ctx, const EllipsoidFrame& head, RGBA colWhite, RGBA colOrange, RGBA colBlack) {
+        fillEllipsoidOutline(ctx, head, colWhite, 36);
+        constexpr int slices = 48, rows = 10;
+        auto sphere = [](double lon, double lat) -> Vec3 {
+            return {std::sin(lon) * std::cos(lat), std::sin(lat), std::cos(lon) * std::cos(lat)};
+        };
+        static const auto cap = [sphere]() {
+            std::array<std::array<Vec3, rows + 1>, slices + 1> mesh{};
+            for (int i = 0; i <= slices; ++i) {
+                double lon = TAU * i / slices - PI;
+                double a = std::abs(lon);
+                // Crisp open white "八字" forehead blaze at lon=0, staying well above both eyes (|lon|≈0.48)
+                // and keeping cheeks/jaw bright creamy-white (|lon|≈1.0..1.7), while seamlessly
+                // enveloping both ear bases and the back of the skull.
+                double edge = 0.33
+                            + 0.68 * std::exp(-a * a / (0.58 * 0.58))
+                            - 0.42 * smooth(a, 1.85, 2.75)
+                            + 0.025 * std::sin(2.0 * lon);
+                for (int j = 0; j <= rows; ++j)
+                    mesh[i][j] = sphere(lon, mix(edge, PI / 2.0, static_cast<double>(j) / rows));
+            }
+            return mesh;
+        }();
+
+        auto projectCapVert = [&](const Vec3& v, double sc) -> std::pair<double, double> {
+            double d = dot(v, head.q);
+            Vec3 p = (d < 0.0) ? nrm(add(v, head.q, -d), v) : v;
+            return head.at(p.x * sc, p.y * sc, p.z * sc);
+        };
+
+        auto paintHalf = [&](RGBA col, bool blackHalf) {
+            ctx.setFillStyle(col);
+            ctx.beginPath();
+            for (int i = 0; i < slices; ++i) {
+                // slices/2 = 24 is exact lon = 0.0; slices 0..23 are lon in [-PI, 0) (black right side),
+                // slices 24..47 are lon in [0, +PI) (orange left side).
+                // Extend the orange pass by 1 boundary slice at lon=0 & lon=-PI (under black) so the
+                // crown dividing seam has ZERO 0.5px anti-alias gap while never bleeding onto the black ear!
+                bool isBlackSlice = (i < slices / 2);
+                if (blackHalf) {
+                    if (!isBlackSlice) continue;
+                } else {
+                    if (isBlackSlice && i != 0 && i != slices / 2 - 1) continue;
+                }
+                int first = rows, last = 0;
+                for (int j = 0; j < rows; ++j) {
+                    double dMax = std::max(std::max(dot(cap[i][j], head.q), dot(cap[i + 1][j], head.q)),
+                                           std::max(dot(cap[i][j + 1], head.q), dot(cap[i + 1][j + 1], head.q)));
+                    if (dMax <= 0.0) continue;
+                    first = std::min(first, j);
+                    last = j + 1;
+                }
+                if (first >= last) continue;
+                for (int j = first; j <= last; ++j) {
+                    double sc = (j > 0) ? 1.02 : 1.0;
+                    auto [x, y] = projectCapVert(cap[i][j], sc);
+                    if (j == first) ctx.moveTo(x, y);
+                    else ctx.lineTo(x, y);
+                }
+                for (int j = last; j >= first; --j) {
+                    double sc = (j > 0) ? 1.02 : 1.0;
+                    auto [x, y] = projectCapVert(cap[i + 1][j], sc);
+                    ctx.lineTo(x, y);
+                }
+                ctx.closePath();
+            }
+            ctx.fill();
+        };
+
+        paintHalf(colOrange, false);
+        paintHalf(colBlack, true);
+    }
+
     // Calico and Jianzhou share the same depth ordering and white socks.
     void drawPatchedCoat(Canvas2D& ctx, const SolvedRig& rig, const CoatPalette& pal, bool hi) {
         const RGBA colOrange = RGBA::fromHex(0xEE8E35); // Exact ginger orange matching ORANGE_PAL
@@ -1699,13 +1833,39 @@ private:
             {rig.hz.x * (SKULL[2] * 1.08), rig.hz.y * (SKULL[2] * 1.08), rig.hz.z * (SKULL[2] * 1.08)}
         );
 
-        // Paint each ear cleanly using its smooth capsule-hull SDF contour (zero slice gaps!)
+        // Paint each ear cleanly using its smooth capsule-hull SDF contour (Jianzhou uses shared brown so skull union is fine)
         auto paintEarPatch = [&](int earPart, RGBA col) {
             int box[4];
             partBox(earPart, box);
             marchingSquares(partSDF_[earPart].data(), 0.3, 2, box);
             ctx.setFillStyle(col);
             traceContours(ctx);
+            ctx.fill();
+        };
+
+        // Paint ONLY the pure ear silhouette (without the skull union in partSDF_[PART_EARL/R]) so one
+        // colored ear NEVER overwrites the opposite ear or leaves orange/black skull halos around it!
+        auto paintPureEar = [&](int earPart, RGBA col) {
+            int step = hi ? 1 : 2;
+            ctx.setFillStyle(col);
+            ctx.beginPath();
+            for (const auto& pr : parts_) {
+                if (pr.part != earPart || pr.rim != 3) continue;
+                int last = std::max(pr.b, pr.a + 1);
+                for (int r = pr.a; r < last; ++r) {
+                    int n = std::min(r + 1, pr.b);
+                    int rOff = r * L_ANG, nOff = n * L_ANG;
+                    bool firstPt = true;
+                    for (int e = 0; e < L_ANG; e += step) {
+                        int pick = (supD_[rOff + e] >= supD_[nOff + e]) ? (rOff + e) : (nOff + e);
+                        double px = supX_[pick] + 1.15 * cosTbl_[e];
+                        double py = supY_[pick] + 1.15 * sinTbl_[e];
+                        if (firstPt) { ctx.moveTo(px, py); firstPt = false; }
+                        else ctx.lineTo(px, py);
+                    }
+                    ctx.closePath();
+                }
+            }
             ctx.fill();
         };
 
@@ -1851,24 +2011,18 @@ private:
             double earLDepth = project(rig.earLTip).depth;
             double earRDepth = project(rig.earRTip).depth;
             bool leftCloser = (earLDepth >= earRDepth);
-            // Far ear then closer ear (smooth SDF contours)
-            paintEarPatch(leftCloser ? PART_EARR : PART_EARL, leftCloser ? colBlack : colOrange);
-            paintEarPatch(leftCloser ? PART_EARL : PART_EARR, leftCloser ? colOrange : colBlack);
-            // Clean creamy-white skull base ("开脸" white muzzle, cheeks, chin & center blaze)
-            fillEllipsoidOutline(ctx, headEF, colWhite, 36);
-            // Slightly expanded cap frame (1.035x) eliminates the 0.5px alpha seam at the ear-skull junction
-            EllipsoidFrame headCapEF = makeEllipsoidFrame(
+            // 1.065x skull frame (paired with 1.02x cap) seals the ear-melt seam cleanly without swallowing far ears
+            EllipsoidFrame calHeadEF = makeEllipsoidFrame(
                 rig.head,
-                {rig.hx.x * (SKULL[0] * 1.115), rig.hx.y * (SKULL[0] * 1.115), rig.hx.z * (SKULL[0] * 1.115)},
-                {rig.hy.x * (SKULL[1] * 1.115), rig.hy.y * (SKULL[1] * 1.115), rig.hy.z * (SKULL[1] * 1.115)},
-                {rig.hz.x * (SKULL[2] * 1.115), rig.hz.y * (SKULL[2] * 1.115), rig.hz.z * (SKULL[2] * 1.115)}
+                {rig.hx.x * (SKULL[0] * 1.065), rig.hx.y * (SKULL[0] * 1.065), rig.hx.z * (SKULL[0] * 1.065)},
+                {rig.hy.x * (SKULL[1] * 1.065), rig.hy.y * (SKULL[1] * 1.065), rig.hy.z * (SKULL[1] * 1.065)},
+                {rig.hz.x * (SKULL[2] * 1.065), rig.hz.y * (SKULL[2] * 1.065), rig.hz.z * (SKULL[2] * 1.065)}
             );
-            // Left upper forehead / temple patch in warm orange (#EE8E35), joining orange left ear
-            fillEllipsoidCap(ctx, headCapEF, {0.72, 0.72, 0.24}, 0.56, colOrange);
-            // Right upper crown / temple patch in warm charcoal-black (#231F1E), joining black right ear
-            fillEllipsoidCap(ctx, headCapEF, {-0.72, 0.70, 0.18}, 0.58, colBlack);
-            // Warm orange accent on back-left of skull (keeps rear view cute & balanced!)
-            fillEllipsoidCap(ctx, headCapEF, {0.38, 0.44, -0.82}, 0.70, colOrange);
+            // Pure ear silhouettes (far ear first, closer ear second) — zero cross-ear skull overwrite!
+            paintPureEar(leftCloser ? PART_EARR : PART_EARL, leftCloser ? colBlack : colOrange);
+            paintPureEar(leftCloser ? PART_EARL : PART_EARR, leftCloser ? colOrange : colBlack);
+            // Seamless 3D spherical-cap "八字开脸" calico skull & bangs (zero floating circles or ear gaps!)
+            drawCalicoHead(ctx, calHeadEF, colWhite, colOrange, colBlack);
         };
 
         // Strict depth-ordered painter's pass (eliminates curled sleeping-tail flicker & paw-cut holes!):
@@ -2123,6 +2277,91 @@ private:
                 ctx.fill();
             }
         }
+    }
+
+    // 3D curved pink paw pads (1 main palm bean + 3 little toe beans) projected directly onto
+    // each foot ellipsoid's underside; automatically appears with natural depth occlusion whenever
+    // a paw lifts, swats, grooms, climbs the screen edge, kicks, or rolls belly-up!
+    void drawPawPads(Canvas2D& ctx, const SolvedRig& rig, const CatPose& Q, const CoatPalette& pal) const {
+        const Vec3 viewDir{0.0, SE, CE};
+        const double baseAlpha = ctx.globalAlpha();
+        const auto& J = rig.F;
+
+        for (int idx = 0; idx < 4; ++idx) {
+            // Suppress pads on paws tucked flat on the ground in upright loaf/sleep poses (curl>0 rotates
+            // foot dir downward so soleLocal would otherwise face horizontally out of the sleeping chest)
+            const auto& rawLeg = Q.leg(idx);
+            if (rawLeg.y < 2.0 && rawLeg.curl > 0.35 && J.vec({0.0, 1.0, 0.0}).y > 0.55) continue;
+            const auto& lg = rig.legs[idx];
+            Vec3 dA = nrm(cross({0.0, 1.0, 0.0}, lg.dir), {1.0, 0.0, 0.0});
+            Vec3 soleLocal = nrm(cross(dA, lg.dir), {0.0, -1.0, 0.0});
+
+            Vec3 fwdW  = nrm(J.vec(lg.dir), {0.0, 0.0, 1.0});
+            Vec3 sideW = nrm(J.vec(dA), {1.0, 0.0, 0.0});
+            Vec3 soleW = nrm(J.vec(soleLocal), {0.0, -1.0, 0.0});
+
+            // When a front paw lifts high to swat/wave, naturally open the palm slightly toward the paw tip
+            // (0 effect while grounded on the floor so standing/walking paws never show pads on top!)
+            double highLift = lg.front ? smooth(lg.foot.y - Q.root.y, 11.0, 26.0) : 0.0;
+            if (highLift > 0.01 && dot(soleW, viewDir) < 0.45) {
+                soleW = nrm(lerpV(soleW, fwdW, 0.56 * highLift), soleW);
+                fwdW  = nrm(add(fwdW, soleW, -dot(fwdW, soleW)), fwdW);
+                sideW = nrm(cross(fwdW, soleW), sideW);
+            }
+
+            double facing = dot(soleW, viewDir);
+            double vis = smooth(facing, 0.04, 0.26);
+            if (vis <= 0.01) continue;
+
+            // Surface center of the sole on the exact (5.2, 7.0, 4.5) foot ellipsoid
+            Vec3 soleCenter = add(lg.foot, soleW, 4.35);
+            Proj2 pc = project(soleCenter);
+            // Occlusion check against torso, head, tail, and other legs (skip self leg part)
+            if (depthAt(pc.x, pc.y, 1 << (1 + idx)) > pc.depth + 1.2) continue;
+
+            auto evalFootSurface = [&](double u, double v) -> Proj2 {
+                double r2 = u * u + v * v;
+                if (r2 > 0.88) {
+                    double s = std::sqrt(0.88 / r2);
+                    u *= s; v *= s;
+                    r2 = 0.88;
+                }
+                double w = std::sqrt(std::max(0.05, 1.0 - r2));
+                Vec3 p3 = add(add(add(lg.foot, sideW, u * 5.0), fwdW, v * 6.4), soleW, w * 4.45);
+                return project(p3);
+            };
+
+            auto fillBean = [&](double cu, double cv, double ru, double rv, int segs, bool withSoftEdge) {
+                ctx.beginPath();
+                for (int s = 0; s < segs; ++s) {
+                    double a = static_cast<double>(s) / segs * TAU;
+                    Proj2 pt = evalFootSurface(cu + std::cos(a) * ru, cv + std::sin(a) * rv);
+                    if (s == 0) ctx.moveTo(pt.x, pt.y);
+                    else ctx.lineTo(pt.x, pt.y);
+                }
+                ctx.closePath();
+                if (withSoftEdge) {
+                    ctx.setStrokeStyle(RGBA::fromFloatAlpha(196, 86, 108, 0.52));
+                    ctx.setLineWidth(0.75);
+                    ctx.stroke();
+                }
+                ctx.setFillStyle(pal.pad);
+                ctx.fill();
+            };
+
+            ctx.save();
+            ctx.setGlobalAlpha(baseAlpha * vis * 0.96);
+            // Subtle warm-rose contour on Orange coat so pastel pink beans pop crisply even at small/medium desktop size
+            bool needEdge = pal.hasStripe;
+            // Main palm cushion bean
+            fillBean(0.0, -0.14, 0.43, 0.31, 14, needEdge);
+            // 3 adorable little toe beans fanned toward the front of the paw
+            fillBean(-0.40, 0.27, 0.19, 0.18, 10, needEdge);
+            fillBean( 0.00, 0.43, 0.20, 0.19, 10, needEdge);
+            fillBean( 0.40, 0.27, 0.19, 0.18, 10, needEdge);
+            ctx.restore();
+        }
+        ctx.setGlobalAlpha(baseAlpha);
     }
 
     template <typename PathFn>

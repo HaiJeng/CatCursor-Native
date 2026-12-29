@@ -1,5 +1,10 @@
-# Build outputs and temporary files
+# Build outputs, packaged binaries, and temporary files
 build/
+build_mac/
+dist_mac/
+dist_win/
+CatCursor.exe
+*.zip
 _ref/
 *.obj
 *.res
@@ -14,7 +19,8 @@ test.log
 bench.log
 *.log
 
-# Editor / IDE
+# Editor / IDE / OS
 .vs/
 .vscode/
 /.idea/
+.DS_Store

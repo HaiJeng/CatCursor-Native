@@ -11,6 +11,11 @@ $vsPath = & $vswhere -latest -products * -property installationPath
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
 if (!(Test-Path $vcvars)) { throw "Could not find vcvars64.bat at $vcvars" }
 
+$verDefine = ""
+if ($env:APP_VERSION -and ($env:APP_VERSION -match '^[0-9]+\.[0-9]+\.[0-9]+$')) {
+  $verDefine = "/DCATCURSOR_VERSION_STR=\`"$($env:APP_VERSION)\`""
+}
+
 # Keep ALL temporary files inside project build\ directory (zero C: / %TEMP% writes)
 $bat = Join-Path $buildDir "compile.bat"
 @"
@@ -21,7 +26,7 @@ call "$vcvars" >nul
 if errorlevel 1 exit /b 1
 rc.exe /nologo /fo "$buildDir\resource.res" "$projDir\src\resource.rc"
 if errorlevel 1 exit /b 1
-cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNDEBUG $(if ($ProfileAllocations) { '/DCAT_PROFILE_ALLOCS' }) ^
+cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNDEBUG $verDefine $(if ($ProfileAllocations) { '/DCAT_PROFILE_ALLOCS' }) ^
   /Fo"$buildDir\main.obj" /Fe"$projDir\CatCursor.exe" ^
   "$projDir\src\main.cpp" "$buildDir\resource.res" ^
   /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF /MANIFEST:NO

@@ -17,6 +17,24 @@ enum class PawSide {
     Both = 2
 };
 
+// Follow speed encoding (100% backward-compatible with legacy 0/1/2 settings):
+// - 50..300: continuous speed multiplier percentage (50 = 0.5x, 100 = 1.0x default, 200 = 2.0x, 300 = 3.0x)
+// - kFollowSpeedClassic (2): classic v1.0.0 instant-leash follow mode
+inline constexpr int kFollowSpeedMinPct  = 50;
+inline constexpr int kFollowSpeedDefault = 100;
+inline constexpr int kFollowSpeedMaxPct  = 300;
+inline constexpr int kFollowSpeedClassic = 2;
+
+inline int normalizeFollowSpeed(int raw) {
+    if (raw == 0) return kFollowSpeedDefault; // legacy Standard
+    if (raw == 1) return 200;                 // legacy Fast (2x)
+    if (raw == kFollowSpeedClassic) return kFollowSpeedClassic;
+    if (raw >= kFollowSpeedMinPct && raw <= kFollowSpeedMaxPct) {
+        return std::clamp(raw, kFollowSpeedMinPct, kFollowSpeedMaxPct);
+    }
+    return kFollowSpeedDefault;
+}
+
 // Exact port of CatController + Shake detector from Resources/cat.js.
 class CatController {
 public:
@@ -30,6 +48,14 @@ public:
         bool on = false;
     };
 
+    struct FootprintOut {
+        double x = 0.0;     // screen DIP X
+        double y = 0.0;     // screen DIP Y
+        double angle = 0.0; // 2D screen rotation radians (0 = toes pointing up -Y)
+        double scale = 1.0; // cat scale
+        bool front = true;
+    };
+
     struct FrameOut {
         CatPose pose;
         double x = 0, y = 0, scale = 1.0;
@@ -38,6 +64,8 @@ public:
         double away = 0;
         double clipNoteAlpha = 0.0;
         double clipNoteToss = 0.0;
+        std::array<FootprintOut, 4> footprints{};
+        int footprintCount = 0;
         const char* state = "idle";
     };
 
@@ -120,6 +148,9 @@ public:
         hasLastOut_ = false;
         hasPrevPtr_ = false;
         headAimHold_ = 0.0;
+        wallEdge_ = 0;
+        wallHoldDur_ = 0.0;
+        wallStretchedThisVisit_ = false;
     }
 
     void setScale(double s) {
@@ -174,12 +205,23 @@ public:
         bA_.until = std::max(bA_.until, std::min(nowMs, lV_ + 100.0) + TUNE_ROLL_QUIET * 1000.0);
     }
 
+    void setFollowSpeed(int speedVal) {
+        int norm = normalizeFollowSpeed(speedVal);
+        if (norm == followSpeed_) return;
+        followSpeed_ = norm;
+        chaseV_ = 720.0 * followMultiplier();
+        if (w_.active) startDash();
+    }
+
     void setFunAnimations(bool enabled) {
         funAnims_ = enabled;
         if (!enabled) {
             mq_ = false;
             edgePerch_ = false;
             perchW_ = 0.0;
+            wallEdge_ = 0;
+            wallHoldDur_ = 0.0;
+            wallStretchedThisVisit_ = false;
             startleT_ = 0.0;
             headAimHold_ = 0.0;
             clipPopT_ = 0.0;
@@ -202,6 +244,18 @@ public:
     // 7) Resting near the taskbar edge -> relaxed dangling-tail perch sway
     void setEdgePerch(bool onEdge) {
         edgePerch_ = funAnims_ ? onEdge : false;
+    }
+
+    // 9) Resting near an outer left (-1) or right (+1) physical screen edge -> upright wall stretch!
+    void setWallEdge(int side) {
+        int next = funAnims_ ? ((side < 0) ? -1 : (side > 0 ? 1 : 0)) : 0;
+        if (next != wallEdge_) {
+            wallEdge_ = next;
+            wallHoldDur_ = 0.0;
+            if (next == 0 || next != lastWallSide_) {
+                wallStretchedThisVisit_ = false;
+            }
+        }
     }
 
     // 6a) Clipboard copy (WM_CLIPBOARDUPDATE or Ctrl+C/X): joyful hop & hold a tiny paper note in mouth!
@@ -506,6 +560,25 @@ public:
                 switchState(ClipId::Sit, 0.22);
                 XA_ = 1.95; // sit briefly then drift naturally into LieDown -> Sleep (30Hz)
             }
+        } else if (pA_.name == ClipId::WallStretch) {
+            pA_.t += dt / meta.duration;
+            // Crisp 78-deg lateral profile hugging the vertical screen bezel (head subtly angles +15 deg toward viewer at peak!)
+            double wallYaw = (wallStretchSide_ < 0 ? -78.0 : 78.0) * DEG;
+            q_ = CatPose::wrap(q_ + CatPose::wrap(wallYaw - q_) * (1.0 - std::exp(-dt / 0.10)));
+            g_ = q_;
+            // Gently align ground anchor during stand-up so raised front paws press flush against the monitor bezel
+            if (PA_ < 1e20 && pA_.t < 0.30) {
+                double edgeTargetX = (wallStretchSide_ < 0) ? 42.0 : std::max(42.0, wq(PA_) - 42.0);
+                double clampedTarget = clamp(edgeTargetX, wallStartX_ - 54.0, wallStartX_ + 54.0);
+                t_.x += (clampedTarget - t_.x) * (1.0 - std::exp(-dt / 0.11));
+            }
+            if (D || mq_) {
+                switchState(ClipId::Idle, 0.14);
+                nA_ = ClipId::Idle; WA_ = 0.0; XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
+            } else if (pA_.t >= 1.0) {
+                switchState(ClipId::Sit, 0.24);
+                XA_ = 1.65; // relax briefly in Sit then curl up into LieDown -> Sleep if user stays idle
+            }
         } else if (pA_.name == ClipId::Wake) {
             bool fast = !pA_.full;
             pA_.t += dt / (fast ? (0.16 / riseAt_) : meta.duration);
@@ -597,8 +670,9 @@ public:
             else enterRest(*zA_);
         }
 
+        bool wallPending = (funAnims_ && !kA_ && wallEdge_ != 0 && !wallStretchedThisVisit_ && lV_ >= nextWallStretchMs_);
         bool MA = (pA_.name == ClipId::Idle && !mA_.active && !j_.active && !w_.active && eV_ == 0.0 && nA_ == ClipId::Idle && !zA_.has_value());
-        if (MA && !Z_.active && !isTrick(pA_.name) && XA_ > (uA ? 0.2 : 0.5)) {
+        if (MA && !Z_.active && !isTrick(pA_.name) && !wallPending && XA_ > (uA ? 0.2 : 0.5)) {
             double CA = pickRestYaw();
             if (std::fabs(CatPose::wrap(CA - q_)) > 0.25) Z_ = {true, CA, 95.0 / oA_};
         }
@@ -670,7 +744,7 @@ public:
             // - Separated from gentle petting by velocity: gentle strokes (<420 DIP/s) pet & purr; brisk direct pokes (>420 DIP/s) startle!
             bool awakeNotRunning = (pA_.name != ClipId::Sleep && pA_.name != ClipId::LieDown && pA_.name != ClipId::Wake &&
                                     pA_.name != ClipId::SpinFall && pA_.name != ClipId::Purr360 && pA_.name != ClipId::Roll &&
-                                    pA_.name != ClipId::PounceWiggle && pA_.name != ClipId::BigStretch &&
+                                    pA_.name != ClipId::PounceWiggle && pA_.name != ClipId::BigStretch && pA_.name != ClipId::WallStretch &&
                                     nA_ != ClipId::Run && !w_.active && rq_ < 150.0);
             bool canStartle = funAnims_ && !kA_ && awakeNotRunning && !pettingOrShaking && !mA_.active && !j_.active &&
                               lV_ >= nextStartleMs_;
@@ -840,10 +914,32 @@ public:
         }
         oq_ += (dA - oq_) * (1.0 - std::exp(-dt / 0.03));
 
+        // 9) Outer screen-edge upright WallStretch trigger (~1.25s dwell at left or right edge)
+        bool wallReady = funAnims_ && !kA_ && wallEdge_ != 0 && !wallStretchedThisVisit_ && !D && !uA &&
+                         !j_.active && !hasQueuedDashPress_ && !w_.active && !IA_.active && !mA_.active &&
+                         !pettingOrShaking && startleT_ <= 0.0 && lV_ >= nextWallStretchMs_ &&
+                         ((pA_.name == ClipId::Idle && nA_ == ClipId::Idle) || pA_.name == ClipId::Sit);
+        if (wallReady) {
+            wallHoldDur_ += dt;
+            if (wallHoldDur_ >= 1.25) {
+                wallHoldDur_ = 0.0;
+                wallStretchedThisVisit_ = true;
+                wallStretchSide_ = wallEdge_;
+                lastWallSide_ = wallEdge_;
+                wallStartX_ = t_.x;
+                nextWallStretchMs_ = lV_ + 3500.0;
+                Z_.active = false;
+                switchState(ClipId::WallStretch, 0.16);
+                XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
+            }
+        } else {
+            wallHoldDur_ = 0.0;
+        }
+
         if (pA_.name == ClipId::Idle && !j_.active && !hasQueuedDashPress_ && !w_.active && !IA_.active && !Z_.active &&
             eV_ == 0.0 && nA_ == ClipId::Idle && !zA_.has_value() && (MA || kA_)) {
             if (uA) { if (XA_ > 0.22) switchState(ClipId::Loading, 0.3); }
-            else if (XA_ > 1.0) switchState(ClipId::Sit, 0.34);
+            else if (XA_ > (wallReady ? 1.50 : 1.0)) switchState(ClipId::Sit, 0.34);
         }
         if (pA_.name == ClipId::Loading) {
             if (D) { switchState(ClipId::Idle, 0.16); nA_ = ClipId::Idle; WA_ = 0.0; }
@@ -1140,6 +1236,9 @@ public:
         } else {
             lastOut_.grip = {};
         }
+        lastOut_.footprints = pendingFootprints_;
+        lastOut_.footprintCount = pendingFootprintCount_;
+        pendingFootprintCount_ = 0;
         lastOut_.away = std::hypot(toScrX(t_.x + oA_ * std::sin(q_)) - RA_.x, toScrY(t_.z + oA_ * std::cos(q_)) - RA_.y);
         lastOut_.clipNoteAlpha = clipNoteAlpha_;
         lastOut_.clipNoteToss = clipTossT_;
@@ -1170,7 +1269,7 @@ private:
     static inline bool isRestClip(ClipId c) { return c == ClipId::Sit || c == ClipId::LieDown || c == ClipId::Sleep; }
     static inline bool isFunClip(ClipId c) {
         return c == ClipId::PounceWiggle || c == ClipId::BigStretch || c == ClipId::HeadShake ||
-               c == ClipId::GroomPaw || c == ClipId::TailChase;
+               c == ClipId::GroomPaw || c == ClipId::TailChase || c == ClipId::WallStretch;
     }
 
     inline double wq(double x) const { return x / GA_; }
@@ -1480,8 +1579,19 @@ private:
 
     void startDash() {
         double dist = std::max(0.0, std::hypot(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z) - oA_);
-        double curSpd = std::min(std::hypot(l_.x, l_.z), 900.0);
-        w_ = {true, std::max(curSpd, 220.0), clamp(dist / 0.32, 650.0, 2600.0)};
+        if (isClassicFollow()) {
+            w_ = {true, 0.0, clamp(dist / 0.3, 500.0, 9000.0)};
+            return;
+        }
+        double factor = followMultiplier();
+        double curSpd = std::min(std::hypot(l_.x, l_.z), 900.0 * factor);
+        w_ = {true, std::max(curSpd, 220.0 * factor), clamp(dist / 0.32, 650.0, 2600.0) * factor};
+    }
+
+    bool isClassicFollow() const { return followSpeed_ == kFollowSpeedClassic; }
+    double followMultiplier() const {
+        if (isClassicFollow()) return 1.0;
+        return std::clamp(followSpeed_, kFollowSpeedMinPct, kFollowSpeedMaxPct) / 100.0;
     }
 
     void checkShake(double nowMs) {
@@ -1553,10 +1663,15 @@ private:
         double i = CatPose::wrap(q_);
         constexpr double I = -1.35, E = -0.5;
         auto penalty = [&](double D) {
-            double u = toScrX(wq(RA_.x) - oA_ * std::sin(D));
-            double k = toScrY(Bq(RA_.y) - oA_ * std::cos(D));
+            double sn = std::sin(D), cs = std::cos(D);
+            double u = toScrX(wq(RA_.x) - oA_ * sn);
+            double k = toScrY(Bq(RA_.y) - oA_ * cs);
             double px = std::max({0.0, 20.0 - u / GA_, u / GA_ - (PA_ / GA_ - 20.0)});
-            return 0.06 * px + ((k > 60.0 * GA_ && k < Uq_) ? 0.0 : 50.0);
+            // Avoid parking directly below the cursor facing straight North (cos < -0.35, |sin| < 0.75),
+            // where the cat's 2.5D projected torso & head rise directly over the cursor hotspot.
+            double northCover = std::max(0.0, (-cs - 0.35) / 0.65) *
+                                std::max(0.0, (0.75 - std::fabs(sn)) / 0.75);
+            return 0.06 * px + 18.0 * northCover + ((k > 60.0 * GA_ && k < Uq_) ? 0.0 : 50.0);
         };
         if (i > I && i < E && penalty(i) == 0.0) return i;
         double bestU = i, bestCost = 1e9;
@@ -1604,15 +1719,26 @@ private:
         } else if (m > oA_) {
             double x = m - oA_, gA;
             if (w_.active) {
-                w_.max = std::min(2600.0, std::max(w_.max, x / 0.35));
-                w_.v = std::min({w_.v + std::max(w_.max / 0.09, 3600.0) * dt, w_.max, x / 0.065 + 60.0});
+                if (isClassicFollow()) {
+                    w_.max = std::max(w_.max, x / 0.35);
+                    w_.v = std::min({w_.v + w_.max / 0.07 * dt, w_.max, x / 0.055 + 40.0});
+                } else {
+                    double factor = followMultiplier();
+                    w_.max = std::min(2600.0 * factor, std::max(w_.max, x / 0.35 * factor));
+                    w_.v = std::min({w_.v + std::max(w_.max / 0.09, 3600.0 * factor) * dt, w_.max, x / 0.065 + 60.0});
+                }
                 gA = std::max(0.0, x - w_.v * dt);
                 if (gA < 5.0) w_.active = false;
+            } else if (isClassicFollow()) {
+                // v1.0.0 bounds the remaining gap, not velocity. Large flicks can jump by design.
+                gA = std::min(x * std::exp(-dt / 0.026), 34.0);
             } else {
-                // Smooth velocity-bounded chase (eliminates hard 34-unit leash teleport on sharp turns/flicks)
-                double targetSpd = mix(720.0, 2400.0, ss(35.0, 380.0, x));
-                chaseV_ = std::min(targetSpd, chaseV_ + 6800.0 * dt);
-                double wantStep = x * (1.0 - std::exp(-dt / 0.028));
+                // Smooth velocity-bounded chase scaled continuously by followMultiplier() (0.5x..3.0x)
+                double factor = followMultiplier();
+                double targetSpd = mix(720.0, 2400.0, ss(35.0, 380.0, x)) * factor;
+                chaseV_ = std::min(targetSpd, chaseV_ + 6800.0 * factor * dt);
+                double tau = clamp(0.028 / std::sqrt(factor), 0.015, 0.056);
+                double wantStep = x * (1.0 - std::exp(-dt / tau));
                 double maxStep = chaseV_ * dt;
                 gA = std::max(0.0, x - std::min(wantStep, maxStep));
             }
@@ -1620,7 +1746,7 @@ private:
             t_.z += U / m * (x - gA);
         } else {
             w_.active = false;
-            chaseV_ = std::max(720.0, chaseV_ * std::exp(-dt / 0.08));
+            chaseV_ = std::max(720.0 * followMultiplier(), chaseV_ * std::exp(-dt / 0.08));
         }
 
         if (!Z_.active && !w_.active) {
@@ -1793,6 +1919,7 @@ private:
     }
 
     void applyFootPinning(CatPose& pose, double dt, ClipId E, int pawMask, double hopY) {
+        pendingFootprintCount_ = 0;
         const auto& clips = CatClips::instance();
         double m = q_ + pose.root.yaw;
         double D = std::cos(m), u = std::sin(m);
@@ -1804,6 +1931,24 @@ private:
         bool AA = (rq_ < 14.0 && std::fabs(V_) < 0.6);
         double N = std::hypot(l_.x, l_.z * FQ) + std::fabs(V_) * 20.0;
         double O = clamp(0.17 - N * 2e-4, 0.09, 0.17);
+        bool movingForPrint = !kA_ && v && (nA_ == ClipId::Walk || nA_ == ClipId::Run) && rq_ > 28.0 && !w_.active;
+        double screenHeading = std::atan2(u, -D * DV);
+
+        auto tryEmitFootprint = [&](int idx, double gx, double gz) {
+            if (!movingForPrint || pendingFootprintCount_ >= 4) return;
+            double sx = toScrX(gx);
+            double sy = toScrY(gz);
+            double minGap = 24.0 * GA_;
+            if (hasLastPrint_) {
+                if ((lV_ - lastPrintMs_) < 115.0) return;
+                if (std::hypot(sx - lastPrintX_, sy - lastPrintY_) < minGap) return;
+            }
+            hasLastPrint_ = true;
+            lastPrintX_ = sx;
+            lastPrintY_ = sy;
+            lastPrintMs_ = lV_;
+            pendingFootprints_[pendingFootprintCount_++] = {sx, sy, screenHeading, GA_, idx < 2};
+        };
 
         struct StepCandidate { double error; int legIndex; };
         StepCandidate candidates[4];
@@ -1816,6 +1961,7 @@ private:
             if (!sA.inited) {
                 sA = {}; sA.inited = true; sA.x = Cq; sA.z = K; sA.y = NA.y; sA.down = true;
             }
+            bool wasDown = sA.down;
             sA.bx = Cq; sA.bz = K; sA.curl = NA.curl; sA.by = NA.y;
             bool isPaw = ((pawMask >> idx) & 1) != 0;
             if (BA || NA.y > 0.9 || isPaw) {
@@ -1836,10 +1982,16 @@ private:
                 double hop = std::sin(PI * st.u);
                 sA.h = st.h * hop;
                 sA.curl = std::max(sA.curl, 0.5 * hop);
-                if (st.u >= 1.0) { sA.stepping = false; sA.down = true; sA.h = 0.0; }
+                if (st.u >= 1.0) {
+                    sA.stepping = false; sA.down = true; sA.h = 0.0;
+                    tryEmitFootprint(idx, Cq + sA.rx, K + sA.rz);
+                }
             } else {
                 if (sA.down) { sA.rx = sA.x - Cq; sA.rz = sA.z - K; }
-                else sA.down = true;
+                else {
+                    sA.down = true;
+                    if (!wasDown) tryEmitFootprint(idx, Cq + sA.rx, K + sA.rz);
+                }
                 sA.h *= std::exp(-dt / 0.03);
                 if (vq_ > 0.0 && nA_ != ClipId::Idle) {
                     double dec = std::exp(-dt / 0.05 * vq_);
@@ -1937,6 +2089,7 @@ private:
     Vec2 t_{0, 0}, l_{0, 0}, C_{0, 0};
     double q_ = HA, V_ = 0.0, r_ = 0.0, g_ = HA;
     struct { bool active = false; double v = 0, max = 0; } w_;
+    int followSpeed_ = kFollowSpeedDefault;
     double chaseV_ = 720.0;
     double L_ = 0.0, EA_ = 0.0;
     bool P_ = false;
@@ -1956,6 +2109,9 @@ private:
     bool funAnims_ = true;
     bool edgePerch_ = false;
     bool idlePlayToggle_ = false;
+    int wallEdge_ = 0, wallStretchSide_ = -1, lastWallSide_ = 0;
+    bool wallStretchedThisVisit_ = false;
+    double wallHoldDur_ = 0.0, wallStartX_ = 0.0, nextWallStretchMs_ = -1e9;
     double perchW_ = 0.0, perchClock_ = 0.0;
     double runDur_ = 0.0, calmStillDur_ = 0.0;
     double startleT_ = 0.0, clipPopT_ = 0.0, clipDeliverT_ = 0.0;
@@ -1991,6 +2147,10 @@ private:
     struct FootStep { double u = 0, dur = 0.15, x = 0, z = 0, tx = 0, tz = 0, h = 0; bool hasTarget = false; };
     struct Foot { bool inited = false, down = true, stepping = false; double x = 0, z = 0, y = 0, bx = 0, bz = 0, by = 0, rx = 0, rz = 0, h = 0, curl = 0; FootStep step; };
     Foot feet_[4]{};
+    std::array<FootprintOut, 4> pendingFootprints_{};
+    int pendingFootprintCount_ = 0;
+    bool hasLastPrint_ = false;
+    double lastPrintX_ = 0.0, lastPrintY_ = 0.0, lastPrintMs_ = -1e9;
 
     FrameOut lastOut_{};
     bool hasLastOut_ = false;

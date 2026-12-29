@@ -1,0 +1,153 @@
+name: Build & Release (Windows + macOS Universal)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows (x64 MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run safety regression tests
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File .\tests\run_cursor_safety_test.ps1
+
+      - name: Build CatCursor.exe (MSVC C++20)
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith('v')) {
+            $env:APP_VERSION = $env:GITHUB_REF_NAME.Substring(1)
+          }
+          powershell -ExecutionPolicy Bypass -File .\build.ps1
+
+      - name: Run Windows self-test
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath .\CatCursor.exe -ArgumentList '--self-test' -Wait -PassThru
+          if (Test-Path .\test.log) { Get-Content .\test.log }
+          if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+
+      - name: Package CatCursor-Windows-x64.zip (UTF-8 filenames)
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          New-Item -ItemType Directory -Force -Path dist_win | Out-Null
+          Copy-Item .\CatCursor.exe, .\恢复系统指针.bat, .\LICENSE dist_win\
+          $zipPath = Join-Path (Get-Location).Path 'CatCursor-Windows-x64.zip'
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            (Resolve-Path .\dist_win).Path,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false,
+            [System.Text.Encoding]::UTF8
+          )
+          $za = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $names = @($za.Entries | ForEach-Object { $_.FullName })
+            $names | ForEach-Object { Write-Host "ZIP entry: $_" }
+            if ($names -notcontains '恢复系统指针.bat') {
+              throw 'UTF-8 filename verification failed for 恢复系统指针.bat'
+            }
+          } finally {
+            $za.Dispose()
+          }
+          Get-Item $zipPath
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: CatCursor-Windows-x64
+          path: CatCursor-Windows-x64.zip
+
+  build-macos:
+    name: macOS Universal (Intel + Apple Silicon)
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build & sign Universal CatCursor.app
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" == v* ]]; then
+            VER="${TAG#v}"
+            BUILD_NUM="${VER//./}"
+            export APP_VERSION="$VER"
+            export APP_BUILD="$BUILD_NUM"
+          fi
+          chmod +x ./build_mac.sh
+          ./build_mac.sh
+
+      - name: Verify Universal binary, zero GPU frameworks & offline renderer
+        run: |
+          BIN="./dist_mac/CatCursor.app/Contents/MacOS/CatCursor"
+          lipo -info "$BIN" | grep -q "x86_64"
+          lipo -info "$BIN" | grep -q "arm64"
+          codesign --verify --deep --strict --verbose=2 ./dist_mac/CatCursor.app
+          if otool -L "$BIN" | grep -E "MetalKit|WebKit|JavaScriptCore"; then
+            echo "ERROR: unexpected GPU/WebKit framework linked!"
+            exit 1
+          fi
+          "$BIN" --render-samples build_mac/ci_samples
+          "$BIN" --render-cursors build_mac/ci_cursors.png
+          test -f build_mac/ci_samples/22_yarn.png
+          test -f build_mac/ci_cursors.png
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: CatCursor-macOS-Universal
+          path: dist_mac/CatCursor-macOS-Universal.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release-assets/CatCursor-Windows-x64.zip \
+              release-assets/CatCursor-macOS-Universal.zip \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/CatCursor-Windows-x64.zip \
+              release-assets/CatCursor-macOS-Universal.zip \
+              --title "$TAG" \
+              --generate-notes
+          fi

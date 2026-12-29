@@ -30,6 +30,7 @@ enum class ClipId {
     HeadShake,
     GroomPaw,
     TailChase,
+    WallStretch,
     Count
 };
 
@@ -90,6 +91,7 @@ public:
             case ClipId::HeadShake:    return evalHeadShake(t);
             case ClipId::GroomPaw:     return evalGroomPaw(t);
             case ClipId::TailChase:    return evalTailChase(t);
+            case ClipId::WallStretch:  return evalWallStretch(t, yaw);
             default:                   return evalIdle(t);
         }
     }
@@ -190,7 +192,11 @@ private:
         std::array<std::vector<double>, CatPose::TOTAL_FIELDS> v, mi, mo;
         LagCfg lag;
 
-        void build(const std::vector<Keyframe>& keys, LagCfg lags = {}) {
+        void build(const std::vector<Keyframe>& keys) {
+            build(keys, LagCfg{0, 0, 0, 0});
+        }
+
+        void build(const std::vector<Keyframe>& keys, LagCfg lags) {
             lag = lags;
             const size_t n = keys.size();
             ts.resize(n);
@@ -400,6 +406,7 @@ private:
             {ClipId::HeadShake,    "headShake",    0.45, false, 0.0,         0.0,     0.0,      0.0},
             {ClipId::GroomPaw,     "groomPaw",     2.1,  false, 0.0,         0.0,     0.0,      0.0},
             {ClipId::TailChase,    "tailChase",    1.65, false, 0.0,         0.0,     0.0,      0.0},
+            {ClipId::WallStretch,  "wallStretch",  4.60, false, 0.0,         0.0,     0.0,      0.0},
         }};
 
         // yq (idle base)
@@ -1072,6 +1079,89 @@ private:
         p.tail.phase = -q * 4.0 * TAU;
         p.eyes.lookX = 0.9 * env;
         p.eyes.open  = mix(1.0, 1.12, env);
+        return p;
+    }
+
+    // 9) Upright screen-edge wall stretch (4.60s):
+    //    Anticipation dip -> stand up tall onto hind legs -> playful 4-beat alternating pawing climbing up the edge
+    //    -> tall, sleek "long cat" upward stretch with cozy micro-tremor, squinting happy eyes & yawn -> unhurried slide down.
+    CatPose evalWallStretch(double q, double yaw = -78.0 * DEG) const {
+        CatPose p = idle0_;
+        double dip        = bump(q, 0.035, 0.035);
+        double stand      = ss(0.03, 0.12, q) * (1.0 - ss(0.84, 0.96, q));
+        double pawEnv     = win(q, 0.11, 0.50, 0.04);
+        double pawL1      = bump(q, 0.165, 0.048);
+        double pawR1      = bump(q, 0.255, 0.048);
+        double pawL2      = bump(q, 0.345, 0.048);
+        double pawR2      = bump(q, 0.435, 0.048);
+        double pawL       = 0.76 * pawL1 + 1.00 * pawL2;
+        double pawR       = 0.86 * pawR1 + 1.12 * pawR2;
+        double pawDelta   = pawR - pawL;
+        double pawSum     = pawL + pawR;
+        double climbStep  = ss(0.18, 0.46, q) * (1.0 - ss(0.82, 0.92, q));
+        double stretch    = ss(0.47, 0.59, q) * (1.0 - ss(0.79, 0.89, q));
+        double quiver     = std::sin(q * 48.0 * TAU) * win(q, 0.56, 0.79, 0.06);
+        double slideOut   = win(q, 0.82, 0.95, 0.04);
+        double landSquash = bump(q, 0.955, 0.035);
+
+        // Tall upright torso leaning into the wall with hips pulled back & a real feline sway-back curve!
+        // During each wall pat, the chest leans slightly closer & the mid-back dips softly down into a supple curve;
+        // at peak stretch, the spine melts into a deep, graceful concave stretch-arch ("塌腰拉背").
+        p.pelvis.y = mix(p.pelvis.y, 29.0, stand) + 4.5 * stretch + 0.50 * quiver - 3.0 * dip;
+        p.pelvis.z = mix(p.pelvis.z, -16.0, stand) - 4.5 * stretch - 1.5 * pawSum;
+        p.pelvis.roll += (5.0 * pawDelta) * DEG;
+
+        p.chest.y = mix(p.chest.y, 58.0, stand) + 12.0 * stretch + 0.70 * quiver - 4.5 * dip - 2.0 * pawSum;
+        p.chest.z = mix(p.chest.z, 9.5, stand) + 3.0 * stretch + 2.0 * pawSum;
+        p.chest.roll += (9.0 * pawDelta) * DEG;
+
+        p.spineBend = -9.5 * stand - 4.5 * pawSum - 6.0 * stretch;
+
+        // Head peeks curiously up while pawing, then tilts back blissfully with a subtle look toward the viewer
+        double toViewerSign = (yaw < 0.0) ? 1.0 : -1.0;
+        p.head.y = mix(p.head.y, 78.5, stand) + 11.5 * stretch + 0.55 * quiver - 5.0 * dip - 1.5 * pawSum;
+        p.head.z = mix(p.head.z, 10.5, stand) - 3.5 * stretch + 1.5 * pawSum;
+        p.head.pitch += (-11.0 * stand - 15.0 * stretch) * DEG;
+        p.head.roll  += (7.5 * pawDelta) * DEG;
+        p.head.yaw   += (-6.5 * pawDelta + toViewerSign * (8.0 * pawEnv + 15.0 * stretch)) * DEG;
+
+        // Perked ears while pawing -> relaxed blissful ears at peak stretch
+        p.earL.pitch += (-6.0 * pawEnv + 16.0 * stretch) * DEG;
+        p.earR.pitch += (-6.0 * pawEnv + 16.0 * stretch) * DEG;
+        p.earL.splay += (14.0 * stretch) * DEG;
+        p.earR.splay += (14.0 * stretch) * DEG;
+
+        // Hind legs brace cleanly back beneath the pulled-back rump
+        p.legBL.x = mix(p.legBL.x, 11.0, stand);
+        p.legBR.x = mix(p.legBR.x, -11.0, stand);
+        p.legBL.z = mix(p.legBL.z, -14.5, stand) - 4.0 * stretch;
+        p.legBR.z = mix(p.legBR.z, -14.5, stand) - 4.0 * stretch;
+
+        // Front paws climb up the screen edge in 4 alternating pats, then brace high & straight
+        p.legFL.x = mix(p.legFL.x, 8.6, stand) + 1.4 * pawL;
+        p.legFR.x = mix(p.legFR.x, -8.6, stand) - 1.4 * pawR;
+        p.legFL.y = mix(0.0, 56.0, stand) + 23.0 * pawL + 13.0 * climbStep + 26.0 * stretch + 0.9 * quiver;
+        p.legFR.y = mix(0.0, 56.0, stand) + 23.0 * pawR + 13.0 * climbStep + 26.0 * stretch - 0.9 * quiver;
+        p.legFL.z = mix(p.legFL.z, 32.0, stand) + 4.0 * pawL + 1.5 * climbStep + 4.0 * stretch + 4.5 * slideOut;
+        p.legFR.z = mix(p.legFR.z, 32.0, stand) + 4.0 * pawR + 1.5 * climbStep + 4.0 * stretch + 4.5 * slideOut;
+        p.legFL.curl = clamp(0.24 * stand - 0.16 * pawL - 0.10 * stretch + 0.25 * slideOut, 0.0, 1.0);
+        p.legFR.curl = clamp(0.24 * stand - 0.16 * pawR - 0.10 * stretch + 0.25 * slideOut, 0.0, 1.0);
+
+        // Tail drops gently for balance then lifts into a proud curve
+        p.tail.lift     = mix(p.tail.lift, 22.0 * DEG, stand) + 32.0 * DEG * stretch;
+        p.tail.curlUp   = mix(p.tail.curlUp, 58.0 * DEG, stand) + 20.0 * DEG * stretch;
+        p.tail.side    += (10.0 * pawDelta) * DEG + 9.0 * DEG * std::sin(q * 4.0 * TAU) * stand;
+        p.tail.wave     = 0.22 * stand;
+        p.tail.phase    = q * 4.0 * TAU;
+
+        // Curious open eyes while pawing -> blissful squinted crescent eyes + unhurried cozy yawn at peak stretch
+        p.eyes.open   = mix(mix(1.0, 1.12, pawEnv), 0.08, stretch);
+        p.eyes.happy  = 0.95 * stretch;
+        p.eyes.lookY  = -0.60 * pawEnv;
+        p.mouth.open  = 0.52 * bump(q, 0.66, 0.12);
+
+        // Volume-preserving vertical stretch ("long cat" elongation!)
+        p.root.squash = 1.0 - 0.05 * dip + 0.08 * stand + 0.10 * stretch - 0.05 * landSquash;
         return p;
     }
 

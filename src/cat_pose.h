@@ -44,6 +44,7 @@ struct CatPose {
     struct Fx {
         double zzz = 0, hearts = 0, stars = 0, impactL = 0, impactR = 0, purr = 0, meow = 0, loud = 1, boil = 0, phase = 0;
     } fx;
+    double spineBend = 0.0; // extra mid-spine curve along dorsal normal (<0 = concave sway-back stretch, >0 = hunched arch)
 
     static CatPose rest() { return CatPose{}; }
 
@@ -51,10 +52,10 @@ struct CatPose {
         return std::atan2(std::sin(a), std::cos(a));
     }
 
-    // Total number of scalar channels in CatPose (70 doubles)
-    static constexpr int TOTAL_FIELDS = 70;
+    // Total number of scalar channels in CatPose (71 doubles)
+    static constexpr int TOTAL_FIELDS = 71;
     // Channels included in CatController's quintic pose blender (all except eyes.phase, fx.phase, spinner.phase, spinner.alpha)
-    static constexpr int BLEND_FIELDS = 66;
+    static constexpr int BLEND_FIELDS = 67;
 
     // Access leg by index: 0=FL, 1=FR, 2=BL, 3=BR
     Leg& leg(int idx) {
@@ -96,6 +97,7 @@ struct CatPose {
         out[i++] = shadow.alpha; out[i++] = shadow.scale;
         out[i++] = fx.zzz; out[i++] = fx.hearts; out[i++] = fx.stars; out[i++] = fx.impactL; out[i++] = fx.impactR;
         out[i++] = fx.purr; out[i++] = fx.meow; out[i++] = fx.loud; out[i++] = fx.boil; out[i++] = fx.phase;
+        out[i++] = spineBend;
     }
 
     void unpackAll(const double in[TOTAL_FIELDS]) {
@@ -119,6 +121,7 @@ struct CatPose {
         shadow.alpha = in[i++]; shadow.scale = in[i++];
         fx.zzz = in[i++]; fx.hearts = in[i++]; fx.stars = in[i++]; fx.impactL = in[i++]; fx.impactR = in[i++];
         fx.purr = in[i++]; fx.meow = in[i++]; fx.loud = in[i++]; fx.boil = in[i++]; fx.phase = in[i++];
+        spineBend = in[i++];
     }
 
     static bool isAngleField(int allIdx) {

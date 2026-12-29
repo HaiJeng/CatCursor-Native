@@ -77,6 +77,8 @@ jobs:
   build-macos:
     name: macOS Universal (Intel + Apple Silicon)
     runs-on: macos-15-intel
+    # macOS runner 经常分不到（账号配额/队列），失败或取消都不应影响 Windows 发布。
+    continue-on-error: true
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -117,7 +119,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -139,15 +141,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          assets=(release-assets/*.zip)
+          if [ ! -e "${assets[0]}" ]; then
+            echo "ERROR: no assets to publish"
+            exit 1
+          fi
+          ls -lh "${assets[@]}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              release-assets/CatCursor-Windows-x64.zip \
-              release-assets/CatCursor-macOS-Universal.zip \
-              --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" \
-              release-assets/CatCursor-Windows-x64.zip \
-              release-assets/CatCursor-macOS-Universal.zip \
+            gh release create "$TAG" "${assets[@]}" \
               --title "$TAG" \
               --generate-notes
           fi

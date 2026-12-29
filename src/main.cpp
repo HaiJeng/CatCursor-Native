@@ -44,6 +44,7 @@ constexpr UINT WM_APP_TRAY  = WM_APP + 1;
 constexpr UINT WM_APP_MOUSE = WM_APP + 2;
 constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT WM_APP_WAKE  = WM_APP + 4;
+constexpr UINT WM_APP_CURSOR_ERROR = WM_APP + 5;
 constexpr UINT kMsgDpiChanged = 0x02E0; // WM_DPICHANGED
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
@@ -175,6 +176,12 @@ bool setAutoStart(bool enable) {
 
 std::wstring activeEventName(DWORD pid) {
     return L"Local\\CatCursor.Active." + std::to_wstring(pid);
+}
+
+void showCursorRestoreError(HWND hwnd) {
+    MessageBoxW(hwnd,
+        L"系统指针恢复失败。请立即运行程序目录中的“恢复系统指针.bat”，或按 Win+R 输入 main.cpl 重新应用鼠标方案。程序已停止继续替换指针，仍可从托盘退出。",
+        L"猫猫光标 · 指针恢复失败", MB_OK | MB_ICONERROR);
 }
 
 // Dynamic Per-Monitor DPI lookup without linking shcore.lib statically
@@ -789,7 +796,6 @@ struct App {
     std::atomic<bool> wakeSignaled{false};
     HANDLE activeEvent = nullptr;
     HANDLE guardProc = nullptr;
-    HANDLE guardWaitThread = nullptr;
     HANDLE waitTimer = nullptr;
     UINT taskbarCreatedMsg = 0;
 
@@ -838,6 +844,8 @@ struct App {
     bool suspended = false;
     bool closing = false;
     bool drawn = false;
+    bool cursorFaulted = false;
+    bool exitWarningShown = false;
     bool selfTest = false;
     bool clipListening = false;
 
@@ -920,6 +928,10 @@ struct App {
     const wchar_t* trayTipRunning() const { return useEnglish() ? L"CatCursor" : L"猫猫光标"; }
     const wchar_t* trayTipPaused() const  { return useEnglish() ? L"CatCursor · Paused" : L"猫猫光标 · 已暂停"; }
     const wchar_t* trayTipSilent() const  { return useEnglish() ? L"CatCursor · Fullscreen Silent" : L"猫猫光标 · 全屏自动静默中"; }
+    const wchar_t* trayTipCursorFault() const {
+        return useEnglish() ? L"CatCursor · Cursor error, double-click tray"
+                            : L"猫猫光标 · 光标操作失败，双击托盘重试";
+    }
 
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
 
@@ -1010,22 +1022,31 @@ struct App {
     }
 
     bool savePrefsToFile(const std::wstring& path) const {
-        std::ofstream f(path, std::ios::trunc);
-        if (!f) return false;
-        f << coatNameStr() << "\n"
-          << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
-          << (autoPauseFullscreen ? 1 : 0) << "\n"
-          << static_cast<int>(yarnMode) << "\n"
-          << (hideFromCapture ? 1 : 0) << "\n"
-          << (funAnimations ? 1 : 0) << "\n"
-          << (fadeOnTextSelect ? 1 : 0) << "\n"
-          << static_cast<int>(langMode) << "\n"
-          << opacityPct << "\n"
-          << static_cast<int>(followSpeed) << "\n"
-          << (showPawprints ? 1 : 0) << "\n"
-          << (showPawPads ? 1 : 0) << "\n";
-        f.flush();
-        return f.good();
+        std::wstring tempPath = path + L".tmp";
+        std::string data = std::string(coatNameStr()) + "\n" + std::to_string(sizeVal) + "\n" +
+            std::to_string(fpsCap) + "\n" + std::to_string(static_cast<int>(cursorStyle)) + "\n" +
+            (autoPauseFullscreen ? "1\n" : "0\n") + std::to_string(static_cast<int>(yarnMode)) + "\n" +
+            (hideFromCapture ? "1\n" : "0\n") + (funAnimations ? "1\n" : "0\n") +
+            (fadeOnTextSelect ? "1\n" : "0\n") + std::to_string(static_cast<int>(langMode)) + "\n" +
+            std::to_string(opacityPct) + "\n" + std::to_string(followSpeed) + "\n" +
+            (showPawprints ? "1\n" : "0\n") + (showPawPads ? "1\n" : "0\n");
+        HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+            written == data.size() && FlushFileBuffers(file);
+        CloseHandle(file);
+        if (!ok) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        if (!MoveFileExW(tempPath.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        return true;
     }
 
     bool loadPrefsFromRegistry(const wchar_t* regKey = kPrefsRegKey) {
@@ -1117,10 +1138,11 @@ struct App {
         }
     }
 
-    void savePrefs() const {
-        if (selfTest) return;
-        savePrefsToFile(prefsPath());
+    bool savePrefs() const {
+        if (selfTest) return true;
+        bool fileOk = savePrefsToFile(prefsPath());
         savePrefsToRegistry();
+        return fileOk;
     }
 
     void applyCaptureVisibility() {
@@ -1249,23 +1271,45 @@ struct App {
         }
     }
 
-    void restoreCursor() {
+    void savePrefsWithError() {
+        if (savePrefs()) return;
+        MessageBoxW(msgHwnd,
+            L"配置写入 preferences.txt 失败，原文件未被替换；已尝试写入注册表兜底。请检查程序目录是否可写，或磁盘空间是否充足。",
+            L"猫猫光标 · 配置保存失败", MB_OK | MB_ICONWARNING);
+    }
+
+    bool restoreCursor() {
         if (activeEvent && WaitForSingleObject(activeEvent, 0) == WAIT_OBJECT_0) {
-            if (cat::LaserCursor::restore()) {
-                ResetEvent(activeEvent);
-            }
+            if (!cat::LaserCursor::restore()) return false;
+            ResetEvent(activeEvent);
         }
+        return true;
+    }
+
+    void restoreCursorForExit() {
+        closing = true; // 模态提示期间停止定时器和鼠标钩子的重入。
+        if (restoreCursor() || exitWarningShown) return;
+        // 守护进程仍存活时会在主进程退出后恢复；它已退出则必须在关闭前提示。
+        if (guardProc && WaitForSingleObject(guardProc, 0) != WAIT_OBJECT_0) return;
+        exitWarningShown = true;
+        showCursorRestoreError(nullptr); // 主窗口可能已经销毁，不能用旧 HWND 作 owner。
     }
 
     bool applyCursor(bool hidden, bool fullSync = true) {
         if (selfTest) return true;
+        if (cursorFaulted) return false;
         if (cursorStyle == cat::CursorStyle::SystemNative) {
+            if (restoreCursor()) return true;
+        } else {
+            if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
+            SetEvent(activeEvent);
+            if (cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy, fullSync, dpiScale)) return true;
             restoreCursor();
-            return true;
         }
-        if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
-        SetEvent(activeEvent);
-        return cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy, fullSync, dpiScale);
+
+        cursorFaulted = true;
+        if (msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+        return false;
     }
 
     bool isWandSettling() const {
@@ -1347,17 +1391,40 @@ struct App {
     }
 
     void addTrayIcon() {
+        HICON loadedIcon = nid.hIcon;
         nid = {};
         nid.cbSize = sizeof(nid);
         nid.hWnd = msgHwnd;
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
-        nid.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
-                                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+        nid.hIcon = loadedIcon ? loadedIcon : static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
         if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         wcsncpy_s(nid.szTip, trayTipRunning(), _TRUNCATE);
         trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+    }
+
+    bool addTrayIconWithRetry() {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt > 0) Sleep(500);
+            addTrayIcon();
+            if (trayAdded) return true;
+        }
+        return false;
+    }
+
+    void handleTrayUnavailable() {
+        if (closing) return;
+        closing = true;
+        bool restored = restoreCursor();
+        MessageBoxW(msgHwnd,
+            restored
+                ? L"系统托盘图标创建失败，程序将退出。请重启程序；若问题持续，请检查资源管理器或系统托盘设置。"
+                : L"系统托盘不可用，且系统指针恢复失败。请立即运行程序目录中的“恢复系统指针.bat”，或按 Win+R 输入 main.cpl 重新应用鼠标方案。",
+            L"猫猫光标 · 无法显示托盘图标", MB_OK | MB_ICONERROR);
+        DestroyWindow(msgHwnd);
     }
 
     void removeTrayIcon() {
@@ -1413,48 +1480,48 @@ struct App {
     void handleCommand(UINT cmdId) {
         bool redrawNow = false;
         switch (cmdId) {
-            case IDM_COAT_BLACK:  coat = cat::CatCoat::Black;  savePrefs(); redrawNow = true; break;
-            case IDM_COAT_ORANGE: coat = cat::CatCoat::Orange; savePrefs(); redrawNow = true; break;
-            case IDM_COAT_CALICO: coat = cat::CatCoat::Calico; savePrefs(); redrawNow = true; break;
-            case IDM_COAT_JIANZHOU: coat = cat::CatCoat::Jianzhou; savePrefs(); redrawNow = true; break;
-            case IDM_SIZE_SMALL:  sizeVal = 55;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
-            case IDM_SIZE_MEDIUM: sizeVal = 78;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
-            case IDM_SIZE_LARGE:  sizeVal = 116; updateSpriteSizes(); savePrefs(); redrawNow = true; break;
+            case IDM_COAT_BLACK:  coat = cat::CatCoat::Black;  savePrefsWithError(); redrawNow = true; break;
+            case IDM_COAT_ORANGE: coat = cat::CatCoat::Orange; savePrefsWithError(); redrawNow = true; break;
+            case IDM_COAT_CALICO: coat = cat::CatCoat::Calico; savePrefsWithError(); redrawNow = true; break;
+            case IDM_COAT_JIANZHOU: coat = cat::CatCoat::Jianzhou; savePrefsWithError(); redrawNow = true; break;
+            case IDM_SIZE_SMALL:  sizeVal = 55;  updateSpriteSizes(); savePrefsWithError(); redrawNow = true; break;
+            case IDM_SIZE_MEDIUM: sizeVal = 78;  updateSpriteSizes(); savePrefsWithError(); redrawNow = true; break;
+            case IDM_SIZE_LARGE:  sizeVal = 116; updateSpriteSizes(); savePrefsWithError(); redrawNow = true; break;
             case IDM_OPACITY_RESET:
                 opacityPct = 100;
                 catAlpha = catAlphaTarget = 255.0;
-                savePrefs();
+                savePrefsWithError();
                 redrawNow = true;
                 break;
             case IDM_FOLLOW_RESET:
             case IDM_FOLLOW_CLASSIC:
                 followSpeed = (cmdId == IDM_FOLLOW_CLASSIC) ? cat::kFollowSpeedClassic : cat::kFollowSpeedDefault;
                 if (ctrl) ctrl->setFollowSpeed(followSpeed);
-                savePrefs();
+                savePrefsWithError();
                 break;
-            case IDM_FPS_AUTO:    fpsCap = 0;    savePrefs(); break;
-            case IDM_FPS_60:      fpsCap = 60;   savePrefs(); break;
-            case IDM_FPS_30:      fpsCap = 30;   savePrefs(); break;
+            case IDM_FPS_AUTO:    fpsCap = 0;    savePrefsWithError(); break;
+            case IDM_FPS_60:      fpsCap = 60;   savePrefsWithError(); break;
+            case IDM_FPS_30:      fpsCap = 30;   savePrefsWithError(); break;
             case IDM_LANG_AUTO:
                 langMode = LangMode::Auto;
-                savePrefs();
+                savePrefsWithError();
                 updateTrayTip(suspended ? (userPaused ? trayTipPaused() : trayTipSilent()) : trayTipRunning());
                 break;
             case IDM_LANG_ZH:
                 langMode = LangMode::Zh;
-                savePrefs();
+                savePrefsWithError();
                 updateTrayTip(suspended ? (userPaused ? trayTipPaused() : trayTipSilent()) : trayTipRunning());
                 break;
             case IDM_LANG_EN:
                 langMode = LangMode::En;
-                savePrefs();
+                savePrefsWithError();
                 updateTrayTip(suspended ? (userPaused ? trayTipPaused() : trayTipSilent()) : trayTipRunning());
                 break;
             case IDM_CUR_CATNIP:
                 cursorStyle = cat::CursorStyle::CatnipWand;
                 wandQx = wandQy = 0;
                 wandInited = false;
-                savePrefs();
+                savePrefsWithError();
                 if (!suspended && drawn) applyCursor(dragging, true);
                 break;
             case IDM_CUR_LASER_DOT:
@@ -1462,7 +1529,7 @@ struct App {
                 wandBx = wandBy = wandBvx = wandBvy = 0.0;
                 wandQx = wandQy = 0;
                 wandInited = false;
-                savePrefs();
+                savePrefsWithError();
                 if (!suspended && drawn) applyCursor(dragging, true);
                 break;
             case IDM_CUR_DOT:
@@ -1470,36 +1537,39 @@ struct App {
                 wandBx = wandBy = wandBvx = wandBvy = 0.0;
                 wandQx = wandQy = 0;
                 wandInited = false;
-                savePrefs();
+                savePrefsWithError();
                 if (!suspended && drawn) applyCursor(dragging, true);
                 break;
             case IDM_CUR_NATIVE:
                 cursorStyle = cat::CursorStyle::SystemNative;
-                savePrefs();
-                restoreCursor();
+                savePrefsWithError();
+                if (!restoreCursor()) {
+                    cursorFaulted = true;
+                    if (msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+                }
                 break;
             case IDM_YARN_ALWAYS:
                 yarnMode = YarnMode::Always;
-                savePrefs();
+                savePrefsWithError();
                 break;
             case IDM_YARN_HIDE_FILE:
                 yarnMode = YarnMode::HideOnFileDrag;
-                savePrefs();
+                savePrefsWithError();
                 break;
             case IDM_YARN_OFF:
                 yarnMode = YarnMode::Disabled;
                 cancelYarnImmediately();
-                savePrefs();
+                savePrefsWithError();
                 break;
             case IDM_AUTO_FS:
                 autoPauseFullscreen = !autoPauseFullscreen;
-                savePrefs();
+                savePrefsWithError();
                 checkFullscreen();
                 break;
             case IDM_FUN_ANIMS:
                 funAnimations = !funAnimations;
                 if (ctrl) ctrl->setFunAnimations(funAnimations);
-                savePrefs();
+                savePrefsWithError();
                 redrawNow = true;
                 break;
             case IDM_PAW_PADS:
@@ -1520,13 +1590,13 @@ struct App {
                     typingActive = false;
                     catAlphaTarget = 255.0 * (std::clamp(opacityPct, 20, 100) / 100.0);
                 }
-                savePrefs();
+                savePrefsWithError();
                 redrawNow = true;
                 break;
             case IDM_HIDE_CAPTURE:
                 hideFromCapture = !hideFromCapture;
                 applyCaptureVisibility();
-                savePrefs();
+                savePrefsWithError();
                 break;
             case IDM_AUTOSTART:
                 if (!setAutoStart(!isAutoStartEnabled()))
@@ -2286,7 +2356,14 @@ struct App {
         if (std::fabs(catAlpha - catAlphaTarget) < 0.6) catAlpha = catAlphaTarget;
         uint8_t presentAlpha = static_cast<uint8_t>(std::lround(std::clamp(catAlpha, 24.0, 255.0)));
 
-        catWin.present(physX, physY, presentAlpha);
+        if (!catWin.present(physX, physY, presentAlpha)) {
+            if (drawn && !selfTest) {
+                userPaused = true;
+                syncActiveState();
+                updateTrayTip(L"画面呈现失败，已暂停；双击托盘重试");
+            }
+            return;
+        }
 
         if (fileDragging && !filePushGrabbed) {
             filePushGrabbed = ctrl->grab(0.0, 0.0);
@@ -2401,7 +2478,8 @@ struct App {
         bool wantSuspend = userPaused || (autoPauseFullscreen && autoPaused);
         if (wantSuspend == suspended) {
             if (suspended) {
-                updateTrayTip(userPaused ? trayTipPaused() : trayTipSilent());
+                updateTrayTip(cursorFaulted ? trayTipCursorFault()
+                                            : (userPaused ? trayTipPaused() : trayTipSilent()));
             }
             return;
         }
@@ -2433,12 +2511,30 @@ struct App {
         if (suspended) {
             if (waitTimer) CancelWaitableTimer(waitTimer);
             uninstallMouseHook();
-            restoreCursor();
+            if (!restoreCursor()) {
+                bool shouldNotify = !cursorFaulted;
+                cursorFaulted = true;
+                if (shouldNotify && msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+            }
             ctrl.reset();
             catWin.hide(false);
-            updateTrayTip(userPaused ? trayTipPaused() : trayTipSilent());
+            updateTrayTip(cursorFaulted ? trayTipCursorFault()
+                                        : (userPaused ? trayTipPaused() : trayTipSilent()));
         } else {
-            installMouseHook();
+            if (cursorFaulted && !restoreCursor()) {
+                suspended = true;
+                userPaused = true;
+                if (msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+                updateTrayTip(L"猫猫光标 · 指针仍未恢复，请按提示操作");
+                return;
+            }
+            if (!installMouseHook()) {
+                suspended = true;
+                userPaused = true;
+                updateTrayTip(L"鼠标钩子安装失败，已暂停；双击托盘重试");
+                return;
+            }
+            cursorFaulted = false;
             prevAsyncPrimaryDown = queryPrimaryMouseDown();
             POINT pt{};
             GetCursorPos(&pt);
@@ -2446,6 +2542,7 @@ struct App {
             double now = nowMs();
             pollPointer(pt, now);
             renderFrame(now);
+            if (suspended) return; // 呈现失败可能在 renderFrame 内重新暂停。
             if (drawn && (!activeEvent || WaitForSingleObject(activeEvent, 0) != WAIT_OBJECT_0)) {
                 applyCursor(false, true);
             }
@@ -2473,6 +2570,13 @@ struct App {
         }
     }
 
+    // Pure helper so the sleep-tier cap can be unit-tested without a live timer.
+    static int targetHzForTier(int tier, int activeHz) {
+        if (tier == 2) return std::min(30, activeHz);
+        if (tier == 1) return std::min(60, activeHz);
+        return activeHz;
+    }
+
     void armNextTimer(double now) {
         if (!waitTimer || suspended || closing) return;
         bool alphaFading = (std::fabs(catAlpha - catAlphaTarget) > 1.5);
@@ -2483,9 +2587,7 @@ struct App {
         // Keep CPU headroom on slower laptops/iGPUs so rendering never saturates a core
         int budgetHz = std::clamp(static_cast<int>(420.0 / std::max(avgRenderMs, 1.0)), 30, monitorCap);
         int activeHz = (fpsCap > 0) ? fpsCap : budgetHz;
-        int targetHz = (tier == 2) ? std::min(30, activeHz)
-                     : (tier == 1) ? std::min(60, activeHz)
-                                   : activeHz;
+        int targetHz = targetHzForTier(tier, activeHz);
         lastTargetHz_ = targetHz;
         bool lowPower = (targetHz < activeHz);
         inLowPowerTier.store(lowPower, std::memory_order_relaxed);
@@ -2579,17 +2681,6 @@ void App::uninstallMouseHook() {
     }
 }
 
-DWORD WINAPI guardWatcherProc(LPVOID param) {
-    auto* app = static_cast<App*>(param);
-    if (app && app->guardProc) {
-        WaitForSingleObject(app->guardProc, INFINITE);
-        if (!app->closing && app->msgHwnd) {
-            PostMessageW(app->msgHwnd, WM_APP_GUARD_DEAD, 0, 0);
-        }
-    }
-    return 0;
-}
-
 LRESULT CALLBACK spriteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -2602,7 +2693,7 @@ LRESULT CALLBACK spriteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_app && msg == g_app->taskbarCreatedMsg && msg != 0) {
-        g_app->addTrayIcon();
+        if (!g_app->addTrayIconWithRetry()) g_app->handleTrayUnavailable();
         g_app->refreshDisplayMetrics(true);
         return 0;
     }
@@ -2647,14 +2738,24 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app->armNextTimer(now);
             }
             return 0;
+        case WM_APP_CURSOR_ERROR:
         case WM_APP_GUARD_DEAD:
             if (g_app && !g_app->closing) {
-                g_app->restoreCursor();
-                DestroyWindow(hwnd);
+                g_app->userPaused = true;
+                g_app->syncActiveState();
+                bool needsManualRestore = g_app->activeEvent &&
+                    WaitForSingleObject(g_app->activeEvent, 0) == WAIT_OBJECT_0;
+                if (needsManualRestore) showCursorRestoreError(hwnd);
             }
             return 0;
         case WM_TIMER:
             if (g_app && wp == IDT_FULLSCREEN_CHECK) {
+                if (!g_app->closing && g_app->guardProc &&
+                    WaitForSingleObject(g_app->guardProc, 0) == WAIT_OBJECT_0) {
+                    g_app->restoreCursorForExit();
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
                 g_app->checkFullscreen();
             }
             return 0;
@@ -3014,6 +3115,8 @@ int runSelfTest(HINSTANCE hInst) {
 
     app.spriteClassName = sc.lpszClassName;
     if (!app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName)) {
+        std::ofstream log(getExeDir() + L"\\test.log", std::ios::trunc);
+        log << "status=fail reason=sprite-window-create\n";
         return 1;
     }
 
@@ -3107,6 +3210,8 @@ int runSelfTest(HINSTANCE hInst) {
             ShowWindow(hSmall, SW_SHOWNOACTIVATE);
             if (isWindowFullscreen(hSmall)) fsTestOk = false;
             DestroyWindow(hSmall);
+        } else {
+            fsTestOk = false;
         }
         HWND hFull = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED, fc.lpszClassName, L"",
             WS_POPUP, m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, hInst, nullptr);
@@ -3115,6 +3220,8 @@ int runSelfTest(HINSTANCE hInst) {
             ShowWindow(hFull, SW_SHOWNOACTIVATE);
             if (!isWindowFullscreen(hFull)) fsTestOk = false;
             DestroyWindow(hFull);
+        } else {
+            fsTestOk = false;
         }
     }
 
@@ -3982,8 +4089,12 @@ int runSelfTest(HINSTANCE hInst) {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
+    bool passed = app.drawn && visible >= 100 && clickThrough && sleepTier == 2 && fsTestOk &&
+                  noTeleportOk && followSpeedOk && remapOk && yarnModeOk && yarnZOk && captureHideOk &&
+                  prefsOk && pawprintsOk && dizzyOk && funAnimsOk && displayChangeOk && textFadeOk &&
+                  trayMenuOk;
     std::ofstream log(getExeDir() + L"\\test.log", std::ios::trunc);
-    log << "status=ok"
+    log << (passed ? "status=ok" : "status=fail")
         << " sprite=" << app.catWin.width() << "x" << app.catWin.height()
         << " dpi=" << app.dpiScale
         << " visible_pixels=" << visible
@@ -4223,12 +4334,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
             return 1;
         }
         CloseHandle(hReady);
-        app.guardWaitThread = CreateThread(nullptr, 0, guardWatcherProc, &app, 0, nullptr);
     }
 
-    app.addTrayIcon();
+    if (!app.addTrayIconWithRetry()) app.handleTrayUnavailable();
     app.clipListening = (AddClipboardFormatListener(app.msgHwnd) != FALSE);
-    SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
+    if (!app.closing) SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
 
     // High-resolution waitable timer (Windows 10 1803+ / Windows 11)
     app.waitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -4238,7 +4348,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     // Check if already in fullscreen/game at startup before hooking/replacing cursor
     app.autoPaused = app.autoPauseFullscreen ? isFullscreenOrGameActive() : false;
-    if (app.autoPaused) {
+    if (app.closing) {
+        // 托盘不可用时不再安装钩子或替换指针。
+    } else if (app.autoPaused) {
         app.suspended = true;
         app.updateTrayTip(app.trayTipSilent());
     } else {
@@ -4304,13 +4416,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
     if (app.waitTimer) { CancelWaitableTimer(app.waitTimer); CloseHandle(app.waitTimer); }
     app.uninstallMouseHook();
-    app.restoreCursor();
+    app.restoreCursorForExit();
     cat::LaserCursor::cleanupCache();
     app.removeTrayIcon();
     app.clearPawprints(true);
     app.yarnWin.destroy();
     app.catWin.destroy();
-    if (app.guardWaitThread) { CloseHandle(app.guardWaitThread); }
     if (app.guardProc) { CloseHandle(app.guardProc); }
     if (app.activeEvent) { CloseHandle(app.activeEvent); }
     CloseHandle(mutex);

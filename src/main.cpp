@@ -16,6 +16,7 @@
 #include "cat_clips.h"
 #include "cat_rig.h"
 #include "cat_controller.h"
+#include "cat_mood.h"
 #include "yarn.h"
 #include "laser.h"
 #include "tray_menu.h"
@@ -78,6 +79,9 @@ constexpr UINT IDM_OPACITY_RESET     = 1050;
 constexpr UINT IDM_FOLLOW_RESET      = 1051;
 constexpr UINT IDM_FOLLOW_CLASSIC    = 1053;
 constexpr UINT IDM_CHECK_UPDATES     = 1055;
+constexpr UINT IDM_MOOD_LAZY         = 1056;
+constexpr UINT IDM_MOOD_NORMAL       = 1057;
+constexpr UINT IDM_MOOD_LIVELY       = 1058;
 constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
 
@@ -839,6 +843,20 @@ struct App {
     bool showPawPads = true;    // default ON; toggleable in Settings
     bool showPawprints = false; // default OFF; toggleable in Settings
     bool fadeOnTextSelect = true;
+
+    // Mood engine: slow personality variables + local habit statistics.
+    cat::MoodEngine mood;
+    int moodPreset = 2; // 1=Lazy 2=Normal 3=Lively (preferences.txt last line)
+    cat::MoodStats moodStats;
+    uint32_t moodRng = 0x9E3779B9u;
+    double moodTickAccum = 0.0;
+    double moodMinuteAccum = 0.0;
+    double moodStatsSaveAccum = 0.0;
+    double cursorSpeedEwma = 0.0;
+    double moodPrevCursorX = 0.0;
+    double moodPrevCursorY = 0.0;
+    double moodPrevCursorMs = -1.0;
+    double moodLastMs = -1.0;
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
@@ -935,6 +953,37 @@ struct App {
     }
 
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
+    std::wstring moodStatsPath() const { return getExeDir() + L"\\mood_stats.txt"; }
+
+    void loadMoodStats() {
+        std::ifstream in(moodStatsPath());
+        if (!in) return;
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        moodStats = cat::MoodStats::parse(text);
+    }
+
+    bool saveMoodStats() const {
+        const std::wstring path = moodStatsPath();
+        const std::wstring tempPath = path + L".tmp";
+        const std::string data = moodStats.serialize();
+        HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+            written == data.size();
+        CloseHandle(file);
+        if (!ok) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        if (!MoveFileExW(tempPath.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        return true;
+    }
 
     static cat::CatCoat parseCoatName(const std::string& raw) {
         std::string c = raw;
@@ -1018,6 +1067,11 @@ struct App {
         if (f >> pp && (pp == 0 || pp == 1)) {
             showPawPads = (pp != 0);
         }
+        int mp = 2;
+        if (f >> mp && (mp >= 1 && mp <= 3)) {
+            moodPreset = mp;
+            mood.setPreset(static_cast<cat::MoodPreset>(moodPreset));
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
@@ -1030,7 +1084,8 @@ struct App {
             (hideFromCapture ? "1\n" : "0\n") + (funAnimations ? "1\n" : "0\n") +
             (fadeOnTextSelect ? "1\n" : "0\n") + std::to_string(static_cast<int>(langMode)) + "\n" +
             std::to_string(opacityPct) + "\n" + std::to_string(followSpeed) + "\n" +
-            (showPawprints ? "1\n" : "0\n") + (showPawPads ? "1\n" : "0\n");
+            (showPawprints ? "1\n" : "0\n") + (showPawPads ? "1\n" : "0\n") +
+            std::to_string(moodPreset) + "\n";
         HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return false;
@@ -1451,7 +1506,8 @@ struct App {
             IDM_LANG_AUTO, IDM_LANG_ZH, IDM_LANG_EN,
             IDM_AUTO_FS, IDM_FUN_ANIMS, IDM_PAW_PADS, IDM_PAWPRINTS, IDM_TEXT_FADE, IDM_HIDE_CAPTURE, IDM_AUTOSTART,
             IDM_CHECK_UPDATES,
-            IDM_TOGGLE, IDM_EXIT
+            IDM_TOGGLE, IDM_EXIT,
+            IDM_MOOD_LAZY, IDM_MOOD_NORMAL, IDM_MOOD_LIVELY
         };
     }
 
@@ -1475,6 +1531,12 @@ struct App {
         st.autoStart = isAutoStartEnabled();
         st.userPaused = userPaused;
         st.autoPaused = autoPaused;
+        st.moodPreset = moodPreset;
+        st.mood = mood.state();
+        st.stats = moodStats;
+        SYSTEMTIME moodLt{};
+        GetLocalTime(&moodLt);
+        st.localHour = moodLt.wHour;
         return st;
     }
 
@@ -1503,6 +1565,13 @@ struct App {
             case IDM_FPS_AUTO:    fpsCap = 0;    savePrefsWithError(); break;
             case IDM_FPS_60:      fpsCap = 60;   savePrefsWithError(); break;
             case IDM_FPS_30:      fpsCap = 30;   savePrefsWithError(); break;
+            case IDM_MOOD_LAZY:
+            case IDM_MOOD_NORMAL:
+            case IDM_MOOD_LIVELY:
+                moodPreset = (cmdId == IDM_MOOD_LAZY) ? 1 : (cmdId == IDM_MOOD_LIVELY ? 3 : 2);
+                mood.setPreset(static_cast<cat::MoodPreset>(moodPreset));
+                savePrefsWithError();
+                break;
             case IDM_LANG_AUTO:
                 langMode = LangMode::Auto;
                 savePrefsWithError();
@@ -2153,6 +2222,19 @@ struct App {
             ensureController(dipX, dipY, now);
             ctrl->setScale(sizeVal / 100.0);
             ctrl->pointerMove(dipX, dipY, now);
+            // Cursor speed EWMA (DIP/s) drives energy and curiosity.
+            if (moodPrevCursorMs >= 0.0) {
+                const double dtMs = now - moodPrevCursorMs;
+                if (dtMs > 1.0) {
+                    const double dx = (pt.x - moodPrevCursorX) / dpiScale;
+                    const double dy = (pt.y - moodPrevCursorY) / dpiScale;
+                    const double speed = std::hypot(dx, dy) * 1000.0 / dtMs;
+                    cursorSpeedEwma += (speed - cursorSpeedEwma) * 0.2;
+                }
+            }
+            moodPrevCursorX = pt.x;
+            moodPrevCursorY = pt.y;
+            moodPrevCursorMs = now;
         }
 
         // Zero-hook rising-edge detection for Ctrl+C/X (backup to WM_CLIPBOARDUPDATE) and Ctrl+V paste!
@@ -2172,6 +2254,68 @@ struct App {
             prevCtrlCopyDown = false;
             prevCtrlPasteDown = false;
         }
+    }
+
+    static double moodBlendFor(cat::ClipId id) {
+        switch (id) {
+            case cat::ClipId::GroomPaw:
+            case cat::ClipId::Sit:          return 0.22;
+            case cat::ClipId::BigStretch:   return 0.18;
+            case cat::ClipId::Meow:         return 0.16;
+            case cat::ClipId::Roll:         return 0.15;
+            case cat::ClipId::Idle:         return 0.14;
+            case cat::ClipId::LieDown:      return 0.12;
+            case cat::ClipId::Purr360:
+            case cat::ClipId::HeadShake:    return 0.10;
+            case cat::ClipId::PounceWiggle: return 0.08;
+            default:                        return 0.16;
+        }
+    }
+
+    void updateMood(double now, double catDistDip) {
+        if (selfTest) return;
+        if (moodLastMs < 0.0) { moodLastMs = now; return; }
+        const double dt = std::clamp((now - moodLastMs) / 1000.0, 0.0, 0.25);
+        moodLastMs = now;
+        moodTickAccum += dt;
+        moodMinuteAccum += dt;
+        moodStatsSaveAccum += dt;
+
+        SYSTEMTIME lt{};
+        GetLocalTime(&lt);
+        if (moodMinuteAccum >= 60.0) {
+            moodMinuteAccum -= 60.0;
+            moodStats.addMinute(lt.wHour, std::clamp(cursorSpeedEwma / 400.0, 0.0, 1.0),
+                                cat::MoodStats::todayStamp());
+            const double idleSec = (now - lastMoveMs) / 1000.0;
+            moodStats.idleEwmaSeconds = (moodStats.idleEwmaSeconds <= 0.0)
+                ? idleSec
+                : moodStats.idleEwmaSeconds + (idleSec - moodStats.idleEwmaSeconds) * 0.1;
+        }
+        if (moodStatsSaveAccum >= 300.0) {
+            moodStatsSaveAccum = 0.0;
+            saveMoodStats();
+        }
+
+        if (moodTickAccum < 1.0) return;
+        moodTickAccum = std::fmod(moodTickAccum, 1.0);
+        // 光标停住后速度 EWMA 必须回落，否则能量会被最后一段快速移动一直抬高。
+        if (moodPrevCursorMs >= 0.0 && now - moodPrevCursorMs > 200.0) cursorSpeedEwma *= 0.6;
+
+        cat::MoodInputs in;
+        in.cursorSpeedDipPerSec = cursorSpeedEwma;
+        in.idleSeconds = (now - lastMoveMs) / 1000.0;
+        in.catDistDip = catDistDip;
+        in.hourActivity = moodStats.hour[static_cast<size_t>(lt.wHour)];
+        in.idleEwmaSeconds = moodStats.idleEwmaSeconds;
+        in.localHour = lt.wHour;
+        in.yarnGrabbed = yarnHeld;
+        mood.tick(in, 1.0);
+
+        // Drags, yarn play and the fun-animation switch keep full control.
+        if (!funAnimations || dragging || yarnHeld || !ctrl) return;
+        const cat::ClipId next = mood.decide(now / 1000.0, moodRng);
+        if (next != cat::ClipId::Count) ctrl->requestIdleAction(next, moodBlendFor(next));
     }
 
     void renderFrame(double now) {
@@ -2218,6 +2362,7 @@ struct App {
 
         const auto& p = ctrl->update(dt, now);
         controllerPerf.finish();
+        updateMood(now, p.away / dpiScale);
 
         // 7) Zero-API taskbar edge perch check: if cursor rests near the bottom taskbar edge, dangle tail!
         if (!selfTest && funAnimations && (monRect.bottom - workRect.bottom) >= 16) {
@@ -3118,6 +3263,24 @@ int runRenderMenu(const std::wstring& outDir) {
     st.opacityPct = 75;
     if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h, 6) ||
         !savePremulBgraAsPng(outDir + L"\\menu_opacity_zh.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    // 6) Dark ZH: "状态" mood bars + 24h activity
+    st.isEnglish = false;
+    st.mood.energy = 0.72;
+    st.mood.sleepiness = 0.18;
+    st.mood.curiosity = 0.63;
+    st.mood.affection = 0.45;
+    for (int hh = 0; hh < cat::MoodStats::kHours; ++hh) {
+        const double afternoon = std::exp(-std::pow(hh - 15.0, 2.0) / 26.0);
+        const double evening = std::exp(-std::pow(hh - 21.0, 2.0) / 12.0);
+        st.stats.hour[static_cast<size_t>(hh)] = std::clamp(0.15 + afternoon * 0.7 + evening * 0.5, 0.0, 1.0);
+    }
+    st.stats.idleEwmaSeconds = 252.0;
+    st.stats.activeSecondsToday = 11280.0;
+    st.localHour = 16;
+    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h, 8) ||
+        !savePremulBgraAsPng(outDir + L"\\menu_status_zh.png", px.data(), w, h, false)) {
         ok = false;
     }
     return ok ? 0 : 1;
@@ -4343,6 +4506,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.hInst = hInst;
     app.lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
     app.loadPrefs();
+    if (!app.selfTest) app.loadMoodStats();
     app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
     DWORD selfPid = GetCurrentProcessId();
@@ -4476,6 +4640,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     // Clean teardown & restore cursor
     app.closing = true;
+    if (!app.selfTest) app.saveMoodStats();
     app.trayMenu.close();
     if (app.clipListening) { RemoveClipboardFormatListener(app.msgHwnd); app.clipListening = false; }
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);

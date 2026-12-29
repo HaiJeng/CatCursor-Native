@@ -1067,6 +1067,181 @@ void testNativeStylePropagatesRestoreFailure() {
     CHECK(name, eventIsSignaled(f.app));
 }
 
+void testMoodVariablesStayInRange() {
+    const char* name = "mood-variables-range";
+    cat::MoodEngine m;
+    cat::MoodInputs busy;
+    busy.cursorSpeedDipPerSec = 4000.0;
+    busy.catDistDip = 10.0;
+    busy.localHour = 3;
+    for (int i = 0; i < 600; ++i) m.tick(busy, 1.0);
+    CHECK(name, m.state().energy <= 1.0 && m.state().energy >= 0.0);
+    CHECK(name, m.state().sleepiness <= 1.0 && m.state().sleepiness >= 0.0);
+    CHECK(name, m.state().curiosity <= 1.0 && m.state().curiosity >= 0.0);
+    CHECK(name, m.state().affection <= 1.0 && m.state().affection >= 0.0);
+    CHECK(name, m.state().energy > 0.9);
+
+    cat::MoodInputs idle;
+    idle.idleSeconds = 3600.0;
+    idle.localHour = 3;
+    for (int i = 0; i < 600; ++i) m.tick(idle, 1.0);
+    CHECK(name, m.state().sleepiness <= 1.0 && m.state().sleepiness > 0.9);
+    CHECK(name, m.state().energy >= 0.0 && m.state().energy < 0.1);
+}
+
+void testMoodPresetInitialEnergy() {
+    const char* name = "mood-preset-initial-energy";
+    cat::MoodEngine lazy, normal, lively;
+    lazy.setPreset(cat::MoodPreset::Lazy);
+    normal.setPreset(cat::MoodPreset::Normal);
+    lively.setPreset(cat::MoodPreset::Lively);
+    CHECK(name, lazy.state().energy == 0.35);
+    CHECK(name, normal.state().energy == 0.60);
+    CHECK(name, lively.state().energy == 0.80);
+}
+
+void testMoodNeverSleepsWhenAlert() {
+    const char* name = "mood-no-sleep-when-alert";
+    cat::MoodEngine m;
+    cat::MoodEngine::forceStateForTest(m, 0.90, 1.0, 0.5, 0.5);
+    uint32_t rng = 12345;
+    for (int i = 0; i < 200; ++i) {
+        CHECK(name, m.decide(1000.0 + i * 30.0, rng) != cat::ClipId::LieDown);
+    }
+}
+
+void testMoodSleepsWhenTiredAndDrained() {
+    const char* name = "mood-sleep-when-tired";
+    cat::MoodEngine m;
+    cat::MoodEngine::forceStateForTest(m, 0.10, 0.95, 0.5, 0.5);
+    uint32_t rng = 1;
+    CHECK(name, m.decide(500.0, rng) == cat::ClipId::LieDown);
+}
+
+void testMoodCooldownBlocksRepeat() {
+    const char* name = "mood-cooldown-blocks-repeat";
+    cat::MoodEngine m;
+    cat::MoodEngine::forceStateForTest(m, 0.9, 0.1, 1.0, 0.5);
+    uint32_t rng = 7;
+    const cat::ClipId first = m.decide(100.0, rng);
+    CHECK(name, first != cat::ClipId::Count);
+    int actions = 0;
+    for (int i = 0; i < 10; ++i) {
+        if (m.decide(100.5 + i * 0.2, rng) != cat::ClipId::Count) ++actions;
+    }
+    CHECK(name, actions == 0); // 6s 全局间隔内不再出动作
+}
+
+void testMoodPresetActionGap() {
+    const char* name = "mood-preset-action-gap";
+    cat::MoodEngine lazy, lively;
+    lazy.setPreset(cat::MoodPreset::Lazy);
+    lively.setPreset(cat::MoodPreset::Lively);
+    CHECK(name, lively.minActionGapSeconds() < lazy.minActionGapSeconds());
+    CHECK(name, lively.minActionGapSeconds() > 0.0);
+}
+
+void testMoodHourActivityFeedback() {
+    const char* name = "mood-hour-activity-feedback";
+    cat::MoodEngine quiet, busy;
+    cat::MoodInputs q;
+    q.localHour = 14;
+    q.hourActivity = 0.0;
+    q.idleSeconds = 30.0;
+    cat::MoodInputs b = q;
+    b.hourActivity = 1.0;
+    for (int i = 0; i < 60; ++i) {
+        quiet.tick(q, 1.0);
+        busy.tick(b, 1.0);
+    }
+    CHECK(name, busy.state().energy > quiet.state().energy);
+
+    cat::MoodEngine away;
+    cat::MoodInputs a = q;
+    a.idleEwmaSeconds = 60.0;
+    a.idleSeconds = 600.0; // 远超典型闲置 3 倍 → 判定离开
+    away.tick(a, 1.0);
+    CHECK(name, away.state().curiosity < cat::MoodEngine{}.state().curiosity);
+}
+
+void testMoodStatsRoundTrip() {
+    const char* name = "mood-stats-roundtrip";
+    cat::MoodStats s;
+    s.hour[9] = 0.75;
+    s.idleEwmaSeconds = 252.0;
+    s.activeSecondsToday = 11280.0;
+    s.day = 20261229;
+    const cat::MoodStats r = cat::MoodStats::parse(s.serialize());
+    CHECK(name, std::fabs(r.hour[9] - 0.75) < 1e-3);
+    CHECK(name, std::fabs(r.idleEwmaSeconds - 252.0) < 1e-6);
+    CHECK(name, std::fabs(r.activeSecondsToday - 11280.0) < 1e-6);
+    CHECK(name, r.day == 20261229);
+}
+
+void testMoodStatsCorruptInputIsSilent() {
+    const char* name = "mood-stats-corrupt-tolerated";
+    const cat::MoodStats r = cat::MoodStats::parse("garbage\n\nnan nan\n");
+    CHECK(name, r.hour[0] == 0.0);
+    CHECK(name, r.idleEwmaSeconds == 0.0);
+    CHECK(name, r.activeSecondsToday == 0.0);
+}
+
+void testMoodStatsNewDayResetsToday() {
+    const char* name = "mood-stats-day-reset";
+    cat::MoodStats s;
+    s.day = 20261228;
+    s.activeSecondsToday = 999.0;
+    s.addMinute(10, 0.5, 20261229);
+    CHECK(name, s.activeSecondsToday < 999.0);
+    CHECK(name, s.day == 20261229);
+}
+
+void testMoodStatsEwmaBounds() {
+    const char* name = "mood-stats-ewma-bounds";
+    cat::MoodStats s;
+    for (int i = 0; i < 200; ++i) s.addMinute(14, 1.0, 20261229);
+    CHECK(name, s.hour[14] <= 1.0 && s.hour[14] > 0.9);
+    for (int i = 0; i < 400; ++i) s.addMinute(14, 0.0, 20261229);
+    CHECK(name, s.hour[14] >= 0.0 && s.hour[14] < 0.1);
+}
+
+void testMoodDurationFormatting() {
+    const char* name = "mood-menu-summary-text";
+    CHECK(name, cat::formatDurationZh(252.0) == L"4 分 12 秒");
+    CHECK(name, cat::formatDurationZh(11280.0) == L"3 小时 08 分");
+    CHECK(name, cat::formatDurationZh(42.0) == L"42 秒");
+}
+
+void testControllerRejectsIdleActionWhileBusy() {
+    const char* name = "idle-action-requires-idle-clip";
+    cat::CatController ctrl;
+    CHECK(name, !ctrl.requestIdleAction(cat::ClipId::Count, 0.22));
+    CHECK(name, ctrl.requestIdleAction(cat::ClipId::GroomPaw, 0.22));
+    // 一次性动作播放中不得被打断
+    CHECK(name, !ctrl.requestIdleAction(cat::ClipId::HeadShake, 0.22));
+}
+
+void testPrefsRoundTripKeepsMoodPreset() {
+    const char* name = "prefs-mood-preset-line";
+    PrefsFileBackup backup;
+    {
+        AppFixture f;
+        f.app.moodPreset = 3;
+        CHECK(name, f.app.savePrefs());
+        auto loaded = std::make_unique<App>();
+        loaded->loadPrefs();
+        CHECK(name, loaded->moodPreset == 3);
+    }
+    {
+        std::ofstream out(backup.path, std::ios::trunc);
+        out << "orange\n55\n";
+        out.close();
+        auto legacy = std::make_unique<App>();
+        legacy->loadPrefs();
+        CHECK(name, legacy->moodPreset == 2); // 旧文件缺少该行 → 普通档
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1103,6 +1278,20 @@ int main() {
     testResumePresentFailureDoesNotReapplyCursor();
     testSelfTestNeverTouchesSystemCursor();
     testNativeStylePropagatesRestoreFailure();
+    testMoodVariablesStayInRange();
+    testMoodPresetInitialEnergy();
+    testMoodNeverSleepsWhenAlert();
+    testMoodSleepsWhenTiredAndDrained();
+    testMoodCooldownBlocksRepeat();
+    testMoodPresetActionGap();
+    testMoodHourActivityFeedback();
+    testMoodStatsRoundTrip();
+    testMoodStatsCorruptInputIsSilent();
+    testMoodStatsNewDayResetsToday();
+    testMoodStatsEwmaBounds();
+    testMoodDurationFormatting();
+    testControllerRejectsIdleActionWhileBusy();
+    testPrefsRoundTripKeepsMoodPreset();
     if (g_failures) {
         std::cerr << g_failures << " assertion(s) failed\n";
         return 1;

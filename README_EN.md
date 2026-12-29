@@ -64,7 +64,7 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
 
 | Action | Cat Behavior |
 | --- | --- |
-| Move mouse | Cat chases the wand (walks nearby, sprints when far); sits, lies down, and naps (`Zzz`) when idle, automatically parking sideways near the top screen edge so it doesn't cover the cursor |
+| Move mouse | Cat chases the wand (walks nearby, sprints when far); when you stop, it sits down and the personality engine picks its next idle action (play or doze off), automatically parking sideways near the top screen edge so it doesn't cover the cursor |
 | Left / Right / Middle click | Swats the wand tip with left paw, right paw, or both paws (with comic impact lines) |
 | Left-drag on empty space | Wand hides while the cat pushes a 3D rolling yarn ball (rolls away with inertia on release); file drags or "Push Pose Only" keep the cursor visible with a `Stretch` push animation |
 | Scroll wheel | Curls into a ball and rolls forward/backward |
@@ -77,6 +77,17 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
 | Copy / Paste (`Ctrl/Cmd+C` / `V`) | Hops happily carrying a tiny sticker note in its mouth on copy, and shoves it forward on paste (zero keyboard hook); sits with a head spinner when the OS cursor is busy |
 | Rest near taskbar / Dock, or brisk head poke | Perches along the taskbar/Dock swinging its tail; a brisk poke right onto an awake resting cat's head triggers a quick startle hop and arched-back hiss |
 | Hover tray / Open menu bar | Shows live frame rate and worst frame time (`fps ... worstMs ...`) |
+
+---
+
+### Personality Engine & Stats
+
+When the mouse goes quiet the cat runs a local personality engine: four slow variables (energy, sleepiness, curiosity, affection) weight a pool of idle actions (grooming, head shake, stretch, tail chase, roll, purr, nap…), so idle time is no longer just "lie down and sleep".
+
+- **Presets**: right-click → "Behavior & Follow" → "Personality" → Lazy / Normal / Lively. Applied live and saved to `preferences.txt`.
+- **Status panel**: right-click → "Status" shows four mood bars, a 24-hour activity chart (current hour highlighted), typical idle length and active time today.
+- **Local only**: stats live in `mood_stats.txt` next to the executable; nothing is uploaded. Delete the file to start from scratch.
+- Turning off Settings → "Playful Animations" restores the old behavior (sit, lie down, sleep).
 
 ---
 

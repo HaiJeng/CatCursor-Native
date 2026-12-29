@@ -214,6 +214,7 @@ public:
     }
 
     void setFunAnimations(bool enabled) {
+        idleScheduleExternal_ = enabled; // 引擎接管时停用旧的写死待机计时
         funAnims_ = enabled;
         if (!enabled) {
             mq_ = false;
@@ -577,7 +578,8 @@ public:
                 nA_ = ClipId::Idle; WA_ = 0.0; XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
             } else if (pA_.t >= 1.0) {
                 switchState(ClipId::Sit, 0.24);
-                XA_ = 1.65; // relax briefly in Sit then curl up into LieDown -> Sleep if user stays idle
+                // 情绪引擎接管时保持静坐等待调度；关闭彩蛋动画时沿用旧行为自动趴下。
+                XA_ = idleScheduleExternal_ ? 0.0 : 1.65;
             }
         } else if (pA_.name == ClipId::Wake) {
             bool fast = !pA_.full;
@@ -590,7 +592,7 @@ public:
             }
             if (pA_.full && (U > std::max(26.0, FA_) || (S > 260.0 && U > FA_ + 8.0))) wakeUp(true);
             if (fast ? (pA_.t >= riseAt_) : (pA_.t >= 1.0)) {
-                if (!fast && funAnims_ && !D && lV_ >= nextBigStretchMs_) {
+                if (!fast && !idleScheduleExternal_ && funAnims_ && !D && lV_ >= nextBigStretchMs_) {
                     nextBigStretchMs_ = lV_ + 16000.0;
                     switchState(ClipId::BigStretch, 0.18);
                     XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
@@ -605,11 +607,12 @@ public:
                 wakeUp(U > 26.0 || S > 260.0 || mq_);
             } else if (pA_.name == ClipId::LieDown && pA_.t >= 1.0) {
                 switchState(ClipId::Sleep, 0.05);
-            } else if (pA_.name == ClipId::Sit && funAnims_ && !edgePerch_ && XA_ > 1.45 && lV_ >= nextIdlePlayMs_) {
+            } else if (!idleScheduleExternal_ && pA_.name == ClipId::Sit && funAnims_ && !edgePerch_ &&
+                       XA_ > 1.45 && lV_ >= nextIdlePlayMs_) {
                 nextIdlePlayMs_ = lV_ + 20000.0;
                 idlePlayToggle_ = !idlePlayToggle_;
                 switchState(idlePlayToggle_ ? ClipId::GroomPaw : ClipId::TailChase, 0.22);
-            } else if (pA_.name == ClipId::Sit && XA_ > 2.2) {
+            } else if (!idleScheduleExternal_ && pA_.name == ClipId::Sit && XA_ > 2.2) {
                 switchState(ClipId::LieDown, 0.12, sitAt_);
             }
         } else if (pA_.name == ClipId::Loading) {
@@ -1244,6 +1247,20 @@ public:
         lastOut_.clipNoteToss = clipTossT_;
         hasLastOut_ = true;
         return lastOut_;
+    }
+
+    // External idle scheduler entry: only accepts a switch while the cat is in a
+    // loopable resting clip, so one-shot actions are never cut in half.
+    bool requestIdleAction(ClipId next, double blendDur) {
+        if (next == ClipId::Count) return false;
+        if (pA_.name != ClipId::Idle && pA_.name != ClipId::Sit) return false;
+        switchState(next, blendDur);
+        nA_ = ClipId::Idle;
+        WA_ = 0.0;
+        XA_ = 0.0;
+        Sq_ = {RA_.x, RA_.y};
+        FA_ = 0.0;
+        return true;
     }
 
 private:
@@ -2108,6 +2125,7 @@ private:
     // Playful animation state & cooldowns (zero heap allocation, ~120 bytes total)
     bool funAnims_ = true;
     bool edgePerch_ = false;
+    bool idleScheduleExternal_ = false; // 情绪引擎接管待机动作后，旧的写死计时全部让位
     bool idlePlayToggle_ = false;
     int wallEdge_ = 0, wallStretchSide_ = -1, lastWallSide_ = 0;
     bool wallStretchedThisVisit_ = false;

@@ -24,3 +24,4 @@ bench.log
 .vscode/
 /.idea/
 .DS_Store
+mood_stats.txt

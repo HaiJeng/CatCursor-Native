@@ -749,7 +749,7 @@ UpdateCheckOutcome queryLatestReleaseWinHttp() {
             }
             HINTERNET hConn = pConn(hSess, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
             if (hConn) {
-                HINTERNET hReq = pReq(hConn, L"HEAD", L"/Nemo-TuTu/CatCursor-Native/releases/latest",
+                HINTERNET hReq = pReq(hConn, L"HEAD", cat::kReleasesLatestPath,
                                       nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
                 if (hReq) {
                     DWORD disableRedir = WINHTTP_DISABLE_REDIRECTS;

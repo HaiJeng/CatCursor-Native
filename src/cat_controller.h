@@ -396,6 +396,13 @@ public:
         }
     }
 
+    // 空闲推球：朝向盯着球（屏幕 DIP 坐标），每帧喂球当前位置；关掉就回到看指针。
+    void setYarnAim(bool active, double dipX, double dipY) {
+        yarnAimOn_ = active;
+        yarnAimX_ = dipX;
+        yarnAimY_ = dipY;
+    }
+
     // Trigger clip for self-test / demo
     void trigger(ClipId id) {
         if (mA_.active && mA_.until < 1e29) drop();
@@ -457,6 +464,13 @@ public:
         if (dt < 1e-4) {
             if (hasLastOut_) return lastOut_;
             dt = 1e-4;
+        }
+
+        // 推球时原地转身：不能只靠 stepMove，趴着/坐着时它整段不跑。
+        if (yarnAimOn_) {
+            double aim = yarnAimYaw();
+            q_ = CatPose::wrap(q_ + CatPose::wrap(aim - q_) * (1.0 - std::exp(-dt / 0.09)));
+            V_ = 0.0;
         }
 
         auto E = pointerVel();
@@ -529,16 +543,17 @@ public:
             XA_ = 0.0;
             double distNow = std::hypot(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z) - oA_;
             // Aim eagerly at the distant target while wiggling
-            double aimYaw = std::atan2(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z);
+            double aimYaw = yarnAimOn_ ? yarnAimYaw()
+                                       : std::atan2(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z);
             q_ = CatPose::wrap(q_ + CatPose::wrap(aimYaw - q_) * (1.0 - std::exp(-dt / 0.045)));
             g_ = q_;
-            if (distNow < 85.0) {
+            if (distNow < 85.0 && !yarnAimOn_) {
                 switchState(ClipId::Idle, 0.10);
                 nA_ = ClipId::Idle; WA_ = 0.0;
             } else if (pA_.t >= 1.0) {
                 switchState(ClipId::Idle, 0.09);
                 nA_ = ClipId::Idle; WA_ = 0.0;
-                startDash();
+                if (!yarnAimOn_) startDash(); // 推球时别扑向指针
             }
         } else if (pA_.name == ClipId::BigStretch) {
             pA_.t += dt / meta.duration;
@@ -1303,6 +1318,14 @@ private:
 
     inline double wq(double x) const { return x / GA_; }
     inline double Bq(double y) const { return y / (GA_ * DV); }
+
+    // 球在屏幕上的位置换回世界坐标，取从身体中心看过去的角度。
+    double yarnAimYaw() const {
+        double ax = wq(yarnAimX_) - t_.x;
+        double az = Bq(yarnAimY_) - t_.z;
+        if (std::hypot(ax, az) < 1e-6) return q_;
+        return std::atan2(ax, az);
+    }
     // 猫站立的距离：伸爪距离 + 用户设置（DIP 换算到世界坐标的竖直方向）。
     inline double standoff() const {
         return oA_ + cursorDistDip_ / (std::max(GA_, 0.1) * DV);
@@ -1730,6 +1753,7 @@ private:
         if (Z_.active) g_ = CatPose::wrap(g_ + clamp(CatPose::wrap(Z_.to - g_), -Z_.w * dt, Z_.w * dt));
         else if (P_) g_ = std::atan2(vel.x, vel.z);
         else if (eV_ < 0.3 && std::hypot(uA, AA) > mix(0.45, 0.2, ss(150.0, 420.0, D)) * oA_) g_ = std::atan2(uA, AA);
+        if (yarnAimOn_) g_ = yarnAimYaw(); // 推球时一直看着球（原地转身）
 
         double N = CatPose::wrap(g_ - q_);
         if (std::fabs(N) > 2.6 && r_ == 0.0) r_ = (std::sin(q_) > 0.0) ? -1.0 : 1.0;
@@ -1782,7 +1806,7 @@ private:
             chaseV_ = std::max(720.0 * followMultiplier(), chaseV_ * std::exp(-dt / 0.08));
         }
 
-        if (!Z_.active && !w_.active) {
+        if (!Z_.active && !w_.active && !yarnAimOn_) { // 推球时钉住身体，只转身
             S = target.x - t_.x; U = target.z - t_.z;
             m = std::hypot(S, U); if (m < 1e-6) m = 1e-6;
             double x = std::sin(q_), gA = std::cos(q_);
@@ -2123,6 +2147,10 @@ private:
     // Root motion
     Vec2 t_{0, 0}, l_{0, 0}, C_{0, 0};
     double q_ = HA, V_ = 0.0, r_ = 0.0, g_ = HA;
+    // 空闲推球时朝向锁在球上（屏幕 DIP）；同时按住身体位置，否则 q_ 一转
+    // 就会被「绕到指针后方」的重心修正带着走，看起来很滑。
+    bool yarnAimOn_ = false;
+    double yarnAimX_ = 0.0, yarnAimY_ = 0.0;
     struct { bool active = false; double v = 0, max = 0; } w_;
     int followSpeed_ = kFollowSpeedDefault;
     double chaseV_ = 720.0;

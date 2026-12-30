@@ -1482,6 +1482,40 @@ void testIdleYarnCircle() {
     CHECK(name, sx < 120.0);
 }
 
+void testControllerYarnAimTurnsCat() {
+    const char* name = "idle-yarn-aim-turns";
+    cat::CatController c(600.0, 500.0, 1.0);
+    // update() 返回引用，必须自己拷一份
+    cat::CatController::FrameOut out;
+    double t = 0.0;
+    c.pointerMove(600.0, 500.0, 0.0);
+    auto settle = [&](int frames) {
+        for (int i = 0; i < frames; ++i) { t += 16.0; out = c.update(0.016, t); }
+        return out;
+    };
+    const auto base = settle(120);
+    // 球的轨道是绕着身体中心转的（startIdleYarn 用的就是 p.x/p.y）
+    const double cx = base.x, cy = base.y;
+    // 球放在右边：猫要真的转过去
+    c.setYarnAim(true, cx + 40.0, cy);
+    const auto right = settle(120);
+    const double dRight = std::fabs(std::remainder(right.pose.root.yaw - base.pose.root.yaw, 2 * cat::PI));
+    CHECK(name, dRight > 0.6);
+    // 球换到左边：朝向差接近半圈
+    c.setYarnAim(true, cx - 40.0, cy);
+    const auto left = settle(200);
+    const double dLR = std::fabs(std::remainder(left.pose.root.yaw - right.pose.root.yaw, 2 * cat::PI));
+    CHECK(name, std::fabs(dLR - cat::PI) < 0.6);
+    // 转身时身体不能被「绕到指针后方」的修正带着滑走
+    CHECK(name, std::hypot(left.x - right.x, left.y - right.y) < 8.0);
+    // 关掉覆盖后要交还朝向控制权：指针移到别处，猫得跟过去
+    c.setYarnAim(false, 0.0, 0.0);
+    c.pointerMove(cx + 400.0, cy + 400.0, t);
+    const auto back = settle(240);
+    const double dBack = std::fabs(std::remainder(back.pose.root.yaw - left.pose.root.yaw, 2 * cat::PI));
+    CHECK(name, dBack > 0.6);
+}
+
 void testControllerRejectsIdleActionWhileBusy() {
     const char* name = "idle-action-requires-idle-clip";
     cat::CatController ctrl;
@@ -1646,6 +1680,7 @@ int main() {
     testMoodStatsEwmaBounds();
     testMoodDurationFormatting();
     testIdleYarnCircle();
+    testControllerYarnAimTurnsCat();
     testControllerRejectsIdleActionWhileBusy();
     testIdleActionRejectedWhileWalking();
     testCursorGapPushesCatAway();

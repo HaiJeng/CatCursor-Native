@@ -2556,6 +2556,12 @@ struct App {
             ctrl->setSystemLoading(false);
         }
 
+        // 空闲推球期间让猫原地转身盯着球（用上一帧球的落点，滞后 16 ms 无所谓）。
+        if (ctrl) {
+            ctrl->setYarnAim(yarnActive && yarnIdleUntilMs > now, yarn.x,
+                             yarn.z * cat::YarnBall::SE);
+        }
+
         const auto& p = ctrl->update(dt, now);
         controllerPerf.finish();
         updateMood(now, p.away / dpiScale);

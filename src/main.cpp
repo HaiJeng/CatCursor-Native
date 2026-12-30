@@ -2425,6 +2425,11 @@ struct App {
         cat::MoodInputs in;
         in.cursorSpeedDipPerSec = speed;
         in.idleSeconds = (now - lastMoveMs) / 1000.0;
+        // 键盘或鼠标最后一次输入距今。只取时间戳，不碰键值。
+        LASTINPUTINFO li{};
+        li.cbSize = sizeof(li);
+        in.inputIdleSeconds = GetLastInputInfo(&li)
+            ? static_cast<double>(GetTickCount() - li.dwTime) / 1000.0 : 0.0;
         in.catDistDip = catDistDip;
         in.hourActivity = moodStats.hour[static_cast<size_t>(lt.wHour)];
         in.idleEwmaSeconds = moodStats.idleEwmaSeconds;
@@ -2445,11 +2450,11 @@ struct App {
             lastLogClip = static_cast<int>(next);
             lastLogOk = ok;
             if (changed || becameAccepted) {
-                logf("mood clip=%s ok=%d e=%.2f s=%.2f c=%.2f a=%.2f idle=%.0f speed=%.0f hour=%d act=%.2f",
+                logf("mood clip=%s ok=%d e=%.2f s=%.2f c=%.2f a=%.2f idle=%.0f input=%.0fs speed=%.0f hour=%d act=%.2f",
                      cat::CatClips::instance().meta(next).name, ok ? 1 : 0,
                      mood.state().energy, mood.state().sleepiness, mood.state().curiosity,
-                     mood.state().affection, in.idleSeconds, speed, in.localHour,
-                     in.hourActivity);
+                     mood.state().affection, in.idleSeconds, in.inputIdleSeconds, speed,
+                     in.localHour, in.hourActivity);
             }
         }
     }

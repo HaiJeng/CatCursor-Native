@@ -21,7 +21,8 @@ enum class MoodPreset : int {
 
 struct MoodInputs {
     double cursorSpeedDipPerSec = 0.0;
-    double idleSeconds = 0.0;
+    double idleSeconds = 0.0;      // 鼠标没动多久
+    double inputIdleSeconds = 0.0; // 键盘或鼠标最后一次输入距今（不记键值）
     double catDistDip = 1e9;      // cursor distance to the cat centre
     double hourActivity = 0.0;    // 0..1 from MoodStats::hour[localHour]
     double idleEwmaSeconds = 0.0; // typical idle length learned from the user
@@ -83,28 +84,33 @@ public:
         // 作息加权：这个小时你通常在忙 → 猫闲下来也更有精神、更不容易困；通常不在 → 反之。
         // 以前只给精力 ±0.001/s，等于装饰。以 0.15（典型办公活跃度）为中性，限制在 0.8–1.25。
         const double habitGain = std::clamp(1.0 + (0.15 - in.hourActivity) * 0.8, 0.8, 1.25);
+        // 真走开：键盘鼠标都停了，且远超你平时的停顿（至少 90 秒）。
+        // 只看鼠标不行——打字时鼠标也不动；只看 3×平均停顿也不行——平均只有 1–3 秒。
+        away_ = in.inputIdleSeconds > std::max(in.idleEwmaSeconds * 3.0, 90.0);
+        const double awayMul = away_ ? 2.0 : 1.0;
 
-        // 精力：只要在用电脑就该有劲。旧参数（阈值 60、涨 0.012/跌 0.008）在正常办公的
-        // 25–35% 活动秒数下是负的，日志里精力被压到 0，翻滚/追尾全抽不到。
-        double de = (speed > 30.0 ? 0.015 : -0.003 * habitGain) - 0.006 * night;
+        // 精力：只要在用电脑就该有劲。涨速按 (1-e²) 收敛：用一整天停在 0.65–0.85，
+        // 而不是钉死在 1.0（钉住时动作间隔缩到 6 秒，看着一直在抖）。
+        double de = (speed > 30.0 ? 0.015 * (1.0 - st_.energy * st_.energy)
+                                  : -0.003 * habitGain) - 0.006 * night;
         st_.energy = moodClamp01(st_.energy + de * dt);
-        // 睡久不把体力耗到 0：否则挂一夜后猫以 0 体力醒来，头半分钟几乎抽不到动作。
-        // 闸门仍需 energy < 0.35，所以「人走开就一直睡」不受影响。
-        if (in.idleSeconds > 90.0) st_.energy = std::max(st_.energy, 0.30);
+        // 停手 30 秒（键盘也算在用）就别再抽体力：回来时不该从 0 体力开始发呆。
+        if (in.inputIdleSeconds > 30.0) st_.energy = std::max(st_.energy, 0.30);
 
         double ds = (in.idleSeconds > 5.0 ? 0.0025 * habitGain : -0.020) + 0.010 * night;
         if (in.yarnGrabbed) ds -= 0.050;
+        // 人真走了就快点找个地方趴下（约 40 秒到睡觉闸门），别在空桌前自己玩几分钟。
+        if (away_) ds = std::max(ds, 0.020);
         st_.sleepiness = moodClamp01(st_.sleepiness + ds * dt);
 
-        // A stretch well past the user's typical idle length means "away": disengage faster.
-        const double away = (in.idleEwmaSeconds > 0.0 && in.idleSeconds > in.idleEwmaSeconds * 3.0) ? 2.0 : 1.0;
-        // 好奇：跟着「你在用电脑」走。旧阈值要求速度 > 200（快速甩手）才涨，导致好奇长期是 0，
-        // 而翻滚/追尾巴都以好奇为权重，于是那几个动作永远抽不到。
-        st_.curiosity = moodClamp01(st_.curiosity + (speed > 30.0 ? 0.010 : -0.003 * away) * dt);
+        // 好奇：跟着「你在用电脑」走，同样按 (1-c²) 收敛。
+        st_.curiosity = moodClamp01(st_.curiosity +
+            (speed > 30.0 ? 0.010 * (1.0 - st_.curiosity * st_.curiosity)
+                          : -0.003 * awayMul) * dt);
         // 黏人：指针在猫身边且在动，才算「你在陪它玩」。涨跌同速——以前涨 0.020、跌 0.004（5:1），
         // 只要还在用鼠标就永远涨得过跌，于是被钉死在 100%，怎么等都不掉。
         const bool playing = in.catDistDip < 220.0 && speed > 60.0;
-        st_.affection = moodClamp01(st_.affection + (playing ? 0.008 : -0.008 * away) * dt);
+        st_.affection = moodClamp01(st_.affection + (playing ? 0.008 : -0.008 * awayMul) * dt);
     }
 
     double minActionGapSeconds() const {
@@ -145,7 +151,8 @@ public:
     // Returns ClipId::Count when nothing should change this second.
     ClipId decide(double nowSeconds, uint32_t& rng) {
         // Too tired to keep playing: lie down regardless of RNG and the global gap.
-        if (st_.sleepiness > sleepThreshold(preset_) && st_.energy < 0.35) {
+        // 人不在时只看困倦：否则离开后还要等体力见底，会自己玩好几分钟。
+        if (st_.sleepiness > sleepThreshold(preset_) && (st_.energy < 0.35 || away_)) {
             lastActionAt_ = nowSeconds;
             return ClipId::LieDown;
         }
@@ -222,6 +229,7 @@ private:
 
     MoodPreset preset_ = MoodPreset::Normal;
     MoodState st_{};
+    bool away_ = false; // 最近一次 tick 判定的「人真的离开了」
     double lastActionAt_ = -1e9;
     std::array<double, kClipCount> lastUsed_{};
 };

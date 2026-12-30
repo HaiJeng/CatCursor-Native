@@ -1073,7 +1073,7 @@ void testMoodVariablesStayInRange() {
     cat::MoodInputs busy;
     busy.cursorSpeedDipPerSec = 4000.0;
     busy.catDistDip = 10.0;
-    busy.localHour = 3;
+    busy.localHour = 14; // 白天全速用：精力该涨到接近满值（夜里另有 -0.006/s 的衰减）
     for (int i = 0; i < 600; ++i) m.tick(busy, 1.0);
     CHECK(name, m.state().energy <= 1.0 && m.state().energy >= 0.0);
     CHECK(name, m.state().sleepiness <= 1.0 && m.state().sleepiness >= 0.0);
@@ -1083,6 +1083,7 @@ void testMoodVariablesStayInRange() {
 
     cat::MoodInputs idle;
     idle.idleSeconds = 3600.0;
+    idle.inputIdleSeconds = 3600.0; // 键盘也没动 = 人真的走了
     idle.localHour = 3;
     for (int i = 0; i < 600; ++i) m.tick(idle, 1.0);
     CHECK(name, m.state().sleepiness <= 1.0 && m.state().sleepiness > 0.9);
@@ -1161,6 +1162,7 @@ void testMoodHourActivityFeedback() {
     cat::MoodInputs a = q;
     a.idleEwmaSeconds = 60.0;
     a.idleSeconds = 600.0; // 远超典型闲置 3 倍 → 判定离开
+    a.inputIdleSeconds = 600.0;
     away.tick(a, 1.0);
     CHECK(name, away.state().curiosity < cat::MoodEngine{}.state().curiosity);
 
@@ -1299,6 +1301,7 @@ void testMoodAffectionNotPinnedAtFull() {
     cat::MoodEngine::forceStateForTest(awayE, 0.5, 0.5, 0.5, 1.0);
     cat::MoodInputs gone = still;
     gone.idleSeconds = 600.0;
+    gone.inputIdleSeconds = 600.0;
     gone.catDistDip = 1e9;
     gone.idleEwmaSeconds = 30.0;
     for (int i = 0; i < 200; ++i) awayE.tick(gone, 1.0);
@@ -1318,6 +1321,7 @@ void testMoodStaysAliveDuringIntermittentUse() {
     cat::MoodInputs typing = moving; // 手停但人还在（键盘活动），不算离开
     typing.cursorSpeedDipPerSec = 0.0;
     typing.idleSeconds = 0.5;
+    typing.inputIdleSeconds = 0.5;
     for (int i = 0; i < 60; ++i) {
         for (int k = 0; k < 3; ++k) e.tick(moving, 1.0);
         for (int k = 0; k < 7; ++k) e.tick(typing, 1.0);
@@ -1327,6 +1331,7 @@ void testMoodStaysAliveDuringIntermittentUse() {
     // 反过来：真的走开，10 分钟内必须掉到睡觉闸门以下
     cat::MoodInputs gone = typing;
     gone.idleSeconds = 600.0;
+    gone.inputIdleSeconds = 600.0;
     gone.catDistDip = 1e9;
     for (int i = 0; i < 600; ++i) e.tick(gone, 1.0);
     CHECK(name, e.state().energy <= 0.31);
@@ -1358,6 +1363,7 @@ void testMoodSleepKeepsSomeEnergy() {
     cat::MoodInputs in;
     in.cursorSpeedDipPerSec = 0.0;
     in.idleSeconds = 600.0; // 人已经走了十分钟
+    in.inputIdleSeconds = 600.0;
     in.localHour = 3;
     for (int i = 0; i < 300; ++i) e.tick(in, 1.0);
     // 挂一夜也不会把体力耗成 0（否则醒来头半分钟抽不到动作）
@@ -1365,6 +1371,71 @@ void testMoodSleepKeepsSomeEnergy() {
     // 人不在时仍然强制趴下睡：闸门靠 energy < 0.35
     uint32_t rng = 0x12345678u;
     CHECK(name, e.decide(1000.0, rng) == cat::ClipId::LieDown);
+}
+
+void testMoodDeskWorkSettlesBelowMax() {
+    const char* name = "mood-desk-settles-below-max";
+    // 动 3 秒、停 7 秒的办公节奏跑半小时：精力、好奇都应停在中高区间，不能钉在 1.0。
+    // 钉住时 minActionGap 缩到 6 秒，89 分钟换了 371 次姿势，看着一直在抖。
+    cat::MoodEngine e;
+    cat::MoodInputs moving;
+    moving.cursorSpeedDipPerSec = 150.0;
+    moving.catDistDip = 60.0;
+    moving.idleEwmaSeconds = 20.0;
+    moving.localHour = 15;
+    cat::MoodInputs still = moving;
+    still.cursorSpeedDipPerSec = 0.0;
+    still.idleSeconds = 7.0;
+    still.inputIdleSeconds = 7.0;
+    for (int i = 0; i < 30; ++i) {
+        for (int k = 0; k < 3; ++k) e.tick(moving, 1.0);
+        for (int k = 0; k < 7; ++k) e.tick(still, 1.0);
+    }
+    CHECK(name, e.state().energy > 0.5);
+    CHECK(name, e.state().energy < 0.95);
+    CHECK(name, e.state().curiosity < 0.95);
+    CHECK(name, e.minActionGapSeconds() >= 7.0); // 不再 6 秒一个动作
+}
+
+void testMoodAwayNeedsRealInputPause() {
+    const char* name = "mood-away-needs-input-pause";
+    // 打字 5 分钟：鼠标没动（idle 300 秒），但键盘一直在，不算走开。
+    cat::MoodEngine typingE;
+    cat::MoodEngine::forceStateForTest(typingE, 0.80, 0.90, 0.5, 0.5);
+    cat::MoodInputs typing;
+    typing.idleSeconds = 300.0;
+    typing.inputIdleSeconds = 0.5;
+    typing.idleEwmaSeconds = 3.0; // 平均停顿只有几秒，3× 远小于 90 秒
+    uint32_t rng = 5;
+    typingE.tick(typing, 1.0);
+    CHECK(name, typingE.decide(1000.0, rng) != cat::ClipId::LieDown);
+
+    // 同样困，但键盘鼠标都停了 2 分钟 → 直接趴下。
+    cat::MoodEngine goneE;
+    cat::MoodEngine::forceStateForTest(goneE, 0.80, 0.90, 0.5, 0.5);
+    cat::MoodInputs gone = typing;
+    gone.inputIdleSeconds = 120.0;
+    goneE.tick(gone, 1.0);
+    CHECK(name, goneE.decide(1000.0, rng) == cat::ClipId::LieDown);
+}
+
+void testMoodAwayWindsDownWithinAMinute() {
+    const char* name = "mood-away-winds-down";
+    // 离开后约 40 秒困到闸门，而不是按 0.0025/s 玩 5 分钟。
+    cat::MoodEngine e;
+    cat::MoodInputs gone;
+    gone.idleSeconds = 300.0;
+    gone.inputIdleSeconds = 120.0;
+    gone.idleEwmaSeconds = 3.0;
+    gone.localHour = 15;
+    for (int i = 0; i < 45; ++i) e.tick(gone, 1.0);
+    CHECK(name, e.state().sleepiness > 0.8);
+    uint32_t rng = 3;
+    CHECK(name, e.decide(500.0, rng) == cat::ClipId::LieDown);
+
+    // 空桌待很久也不会把精力抽到 0（回来时能立刻有劲）。
+    for (int i = 0; i < 300; ++i) e.tick(gone, 1.0);
+    CHECK(name, e.state().energy >= 0.29 && e.state().energy <= 0.31);
 }
 
 void testMoodStatsNewDayResetsToday() {
@@ -1547,6 +1618,9 @@ int main() {
     testMoodStatsCountsRealActiveSeconds();
     testMoodStatsDayRollsOverImmediately();
     testMoodSleepKeepsSomeEnergy();
+    testMoodDeskWorkSettlesBelowMax();
+    testMoodAwayNeedsRealInputPause();
+    testMoodAwayWindsDownWithinAMinute();
     testMoodStaysAliveDuringIntermittentUse();
     testMoodIdleEwmaTracksRealPauses();
     testMoodAffectionNotPinnedAtFull();

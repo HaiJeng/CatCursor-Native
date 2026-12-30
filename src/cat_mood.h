@@ -59,6 +59,9 @@ public:
         if (in.hourActivity > 0.5) de += 0.002;
         else if (in.hourActivity < 0.1) de -= 0.002;
         st_.energy = moodClamp01(st_.energy + de * dt);
+        // 睡久不把体力耗到 0：否则挂一夜后猫以 0 体力醒来，头半分钟几乎抽不到动作。
+        // 闸门仍需 energy < 0.35，所以「人走开就一直睡」不受影响。
+        if (in.idleSeconds > 90.0) st_.energy = std::max(st_.energy, 0.30);
 
         double ds = (in.idleSeconds > 5.0 ? 0.0025 : -0.020) + 0.010 * night;
         if (in.yarnGrabbed) ds -= 0.050;
@@ -200,16 +203,21 @@ struct MoodStats {
     double activeSecondsToday = 0.0;
     int day = 0;
 
-    void addMinute(int h, double activity01, int today) {
-        if (today != day) {
-            activeSecondsToday = 0.0;
-            day = today;
-        }
+    void addMinute(int h, double activity01, double activeSeconds, int today) {
+        rollover(today);
         if (h < 0 || h >= kHours) return;
         const double a = moodClamp01(activity01);
         double& bucket = hour[static_cast<size_t>(h)];
         bucket += (a - bucket) * 0.15;
-        if (a > 0.05) activeSecondsToday += 60.0;
+        activeSecondsToday += std::max(0.0, activeSeconds);
+    }
+
+    // 跨天后立刻清零「今日」，不必等下一次整分钟采样（否则午夜前后会显示昨天的数）。
+    void rollover(int today) {
+        if (today != day) {
+            activeSecondsToday = 0.0;
+            day = today;
+        }
     }
 
     static int todayStamp() {
@@ -272,9 +280,9 @@ struct MoodStats {
                 i = j;
             }
         }
-        s.idleEwmaSeconds = std::max(0.0, toDouble(lines[1]));
-        s.activeSecondsToday = std::max(0.0, toDouble(lines[2]));
-        s.day = static_cast<int>(std::max(0.0, toDouble(lines[3])));
+        s.idleEwmaSeconds = std::clamp(toDouble(lines[1]), 0.0, 86400.0);
+        s.activeSecondsToday = std::clamp(toDouble(lines[2]), 0.0, 86400.0);
+        s.day = static_cast<int>(std::clamp(toDouble(lines[3]), 0.0, 99999999.0));
         return s;
     }
 };

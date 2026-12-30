@@ -852,6 +852,9 @@ struct App {
     uint32_t moodRng = 0x9E3779B9u;
     double moodTickAccum = 0.0;
     double moodMinuteAccum = 0.0;
+    double moodMinuteSpeedSum = 0.0;
+    double moodMinuteActiveSec = 0.0;
+    int moodMinuteSamples = 0;
     double moodStatsSaveAccum = 0.0;
     double cursorSpeedEwma = 0.0;
     double moodPrevCursorX = 0.0;
@@ -2319,10 +2322,18 @@ struct App {
 
         SYSTEMTIME lt{};
         GetLocalTime(&lt);
+        const int today = lt.wYear * 10000 + lt.wMonth * 100 + lt.wDay;
+        moodStats.rollover(today); // 午夜一过就清「今日」，不必等下一次整分钟采样
         if (moodMinuteAccum >= 60.0) {
             moodMinuteAccum -= 60.0;
-            moodStats.addMinute(lt.wHour, std::clamp(cursorSpeedEwma / 400.0, 0.0, 1.0),
-                                cat::MoodStats::todayStamp());
+            // 整分钟的平均活跃度 + 真实活跃秒数。以前只抽 60 秒边界那一瞬间的 EWMA，
+            // 鼠标停 5 秒就掉到 8%，导致「今日活跃」少算一半以上。
+            const double meanActivity =
+                moodMinuteSamples > 0 ? moodMinuteSpeedSum / moodMinuteSamples : 0.0;
+            moodStats.addMinute(lt.wHour, meanActivity, moodMinuteActiveSec, today);
+            moodMinuteSpeedSum = 0.0;
+            moodMinuteActiveSec = 0.0;
+            moodMinuteSamples = 0;
             const double idleSec = (now - lastMoveMs) / 1000.0;
             moodStats.idleEwmaSeconds = (moodStats.idleEwmaSeconds <= 0.0)
                 ? idleSec
@@ -2337,6 +2348,11 @@ struct App {
         moodTickAccum = std::fmod(moodTickAccum, 1.0);
         // 光标停住后速度 EWMA 必须回落，否则能量会被最后一段快速移动一直抬高。
         if (moodPrevCursorMs >= 0.0 && now - moodPrevCursorMs > 200.0) cursorSpeedEwma *= 0.6;
+        // 1 Hz 采样整分钟，统计才能在整分钟边界给出真实平均值与活跃秒数。
+        const double activity = std::clamp(cursorSpeedEwma / 400.0, 0.0, 1.0);
+        moodMinuteSpeedSum += activity;
+        moodMinuteActiveSec += activity > 0.05 ? 1.0 : 0.0;
+        ++moodMinuteSamples;
 
         cat::MoodInputs in;
         in.cursorSpeedDipPerSec = cursorSpeedEwma;
@@ -4546,6 +4562,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.hInst = hInst;
     app.lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
     app.loadPrefs();
+    app.moodRng = static_cast<uint32_t>(GetTickCount64()) | 1u; // 每次启动换一条随机序列
     if (!app.selfTest) app.loadMoodStats();
     app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 

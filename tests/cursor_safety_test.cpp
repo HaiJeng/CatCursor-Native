@@ -1086,7 +1086,8 @@ void testMoodVariablesStayInRange() {
     idle.localHour = 3;
     for (int i = 0; i < 600; ++i) m.tick(idle, 1.0);
     CHECK(name, m.state().sleepiness <= 1.0 && m.state().sleepiness > 0.9);
-    CHECK(name, m.state().energy >= 0.0 && m.state().energy < 0.1);
+    // 久睡不再把体力耗到 0：留 0.30 保底，醒来才有劲（睡觉闸门仍靠 energy < 0.35）。
+    CHECK(name, m.state().energy >= 0.29 && m.state().energy <= 0.31);
 }
 
 void testMoodPresetInitialEnergy() {
@@ -1184,6 +1185,50 @@ void testMoodStatsCorruptInputIsSilent() {
     CHECK(name, r.hour[0] == 0.0);
     CHECK(name, r.idleEwmaSeconds == 0.0);
     CHECK(name, r.activeSecondsToday == 0.0);
+    // 手改/写坏成天文数字也不能让整型格式化溢出。
+    const cat::MoodStats huge = cat::MoodStats::parse("0.5\n1e308\n1e308\n1e308\n");
+    CHECK(name, huge.idleEwmaSeconds <= 86400.0);
+    CHECK(name, huge.activeSecondsToday <= 86400.0);
+    CHECK(name, huge.day <= 99999999);
+    CHECK(name, !cat::formatDurationZh(huge.activeSecondsToday).empty());
+}
+
+void testMoodStatsCountsRealActiveSeconds() {
+    const char* name = "mood-stats-real-active-seconds";
+    cat::MoodStats s;
+    s.addMinute(14, 0.6, 30.0, 20261230);
+    CHECK(name, std::fabs(s.activeSecondsToday - 30.0) < 1e-6); // 不是固定加 60 秒
+    CHECK(name, std::fabs(s.hour[14] - 0.09) < 1e-6);          // 整分钟平均值进 EWMA
+    s.addMinute(14, 0.0, 0.0, 20261230);
+    CHECK(name, std::fabs(s.activeSecondsToday - 30.0) < 1e-6); // 空转的分钟不再计入
+}
+
+void testMoodStatsDayRollsOverImmediately() {
+    const char* name = "mood-stats-rollover";
+    cat::MoodStats s;
+    s.addMinute(23, 0.5, 60.0, 20261229);
+    CHECK(name, s.activeSecondsToday > 59.0);
+    s.rollover(20261230); // 午夜刚过，不用等下一分钟采样
+    CHECK(name, s.activeSecondsToday == 0.0);
+    CHECK(name, s.day == 20261230);
+    s.rollover(20261230); // 同一天不得重复清零
+    CHECK(name, s.day == 20261230);
+}
+
+void testMoodSleepKeepsSomeEnergy() {
+    const char* name = "mood-sleep-keeps-energy";
+    cat::MoodEngine e;
+    cat::MoodEngine::forceStateForTest(e, 0.0, 1.0, 0.5, 0.5);
+    cat::MoodInputs in;
+    in.cursorSpeedDipPerSec = 0.0;
+    in.idleSeconds = 600.0; // 人已经走了十分钟
+    in.localHour = 3;
+    for (int i = 0; i < 300; ++i) e.tick(in, 1.0);
+    // 挂一夜也不会把体力耗成 0（否则醒来头半分钟抽不到动作）
+    CHECK(name, e.state().energy >= 0.29 && e.state().energy <= 0.31);
+    // 人不在时仍然强制趴下睡：闸门靠 energy < 0.35
+    uint32_t rng = 0x12345678u;
+    CHECK(name, e.decide(1000.0, rng) == cat::ClipId::LieDown);
 }
 
 void testMoodStatsNewDayResetsToday() {
@@ -1191,7 +1236,7 @@ void testMoodStatsNewDayResetsToday() {
     cat::MoodStats s;
     s.day = 20261228;
     s.activeSecondsToday = 999.0;
-    s.addMinute(10, 0.5, 20261229);
+    s.addMinute(10, 0.5, 60.0, 20261229);
     CHECK(name, s.activeSecondsToday < 999.0);
     CHECK(name, s.day == 20261229);
 }
@@ -1199,9 +1244,9 @@ void testMoodStatsNewDayResetsToday() {
 void testMoodStatsEwmaBounds() {
     const char* name = "mood-stats-ewma-bounds";
     cat::MoodStats s;
-    for (int i = 0; i < 200; ++i) s.addMinute(14, 1.0, 20261229);
+    for (int i = 0; i < 200; ++i) s.addMinute(14, 1.0, 60.0, 20261229);
     CHECK(name, s.hour[14] <= 1.0 && s.hour[14] > 0.9);
-    for (int i = 0; i < 400; ++i) s.addMinute(14, 0.0, 20261229);
+    for (int i = 0; i < 400; ++i) s.addMinute(14, 0.0, 0.0, 20261229);
     CHECK(name, s.hour[14] >= 0.0 && s.hour[14] < 0.1);
 }
 
@@ -1361,6 +1406,9 @@ int main() {
     testMoodHourActivityFeedback();
     testMoodStatsRoundTrip();
     testMoodStatsCorruptInputIsSilent();
+    testMoodStatsCountsRealActiveSeconds();
+    testMoodStatsDayRollsOverImmediately();
+    testMoodSleepKeepsSomeEnergy();
     testMoodStatsNewDayResetsToday();
     testMoodStatsEwmaBounds();
     testMoodDurationFormatting();

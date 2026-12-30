@@ -243,8 +243,7 @@ public:
     }
 
 private:
-    void rollMatrix(double dx, double dz) {
-        double dist = std::hypot(dx, dz);
+    void rollMatrix(double dx, double dz) {        double dist = std::hypot(dx, dz);
         if (dist < 1e-4) return;
         double ang = dist / r;
         double ax = dz / dist;
@@ -270,5 +269,16 @@ private:
     std::vector<std::vector<std::array<double, 3>>> strands_;
     std::vector<std::pair<double, double>> drawPts_;
 };
+
+// 空闲时自己推球：绕猫脚下一圈，约 2.4 秒。22° 俯视角下屏幕上是个椭圆，
+// 所以纵向半径乘 SE。返回球心的屏幕坐标（DIP）。
+inline constexpr double kIdleYarnMs = 2400.0;
+
+inline void idleYarnPoint(double elapsedMs, double cx, double cy, double radius,
+                          double& sx, double& sy) {
+    const double a = elapsedMs / kIdleYarnMs * TAU;
+    sx = cx + radius * std::cos(a);
+    sy = cy + radius * std::sin(a) * YarnBall::SE;
+}
 
 } // namespace cat

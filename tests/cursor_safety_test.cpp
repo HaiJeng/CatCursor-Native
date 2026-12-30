@@ -1464,6 +1464,24 @@ void testMoodDurationFormatting() {
     CHECK(name, cat::formatDurationZh(42.0) == L"42 秒");
 }
 
+void testIdleYarnCircle() {
+    const char* name = "idle-yarn-circle";
+    double sx = 0.0, sy = 0.0;
+    // 一整圈回到起点
+    cat::idleYarnPoint(0.0, 100.0, 200.0, 40.0, sx, sy);
+    CHECK(name, std::fabs(sx - 140.0) < 1e-9 && std::fabs(sy - 200.0) < 1e-9);
+    cat::idleYarnPoint(cat::kIdleYarnMs, 100.0, 200.0, 40.0, sx, sy);
+    CHECK(name, std::fabs(sx - 140.0) < 1e-6 && std::fabs(sy - 200.0) < 1e-6);
+    // 最低点：纵向半径按 22° 俯视压扁成 r*SE，不是 r
+    cat::idleYarnPoint(cat::kIdleYarnMs * 0.25, 100.0, 200.0, 40.0, sx, sy);
+    CHECK(name, std::fabs(sx - 100.0) < 1e-6);
+    CHECK(name, std::fabs(sy - (200.0 + 40.0 * cat::YarnBall::SE)) < 1e-6);
+    CHECK(name, sy < 240.0);
+    // 走三分之一圈时球已经离开起点（不是停在原地）
+    cat::idleYarnPoint(cat::kIdleYarnMs / 3.0, 100.0, 200.0, 40.0, sx, sy);
+    CHECK(name, sx < 120.0);
+}
+
 void testControllerRejectsIdleActionWhileBusy() {
     const char* name = "idle-action-requires-idle-clip";
     cat::CatController ctrl;
@@ -1627,6 +1645,7 @@ int main() {
     testMoodStatsNewDayResetsToday();
     testMoodStatsEwmaBounds();
     testMoodDurationFormatting();
+    testIdleYarnCircle();
     testControllerRejectsIdleActionWhileBusy();
     testIdleActionRejectedWhileWalking();
     testCursorGapPushesCatAway();

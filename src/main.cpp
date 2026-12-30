@@ -858,6 +858,7 @@ struct App {
     int moodMinuteSamples = 0;
     double moodStatsSaveAccum = 0.0;
     double cursorSpeedEwma = 0.0;
+    cat::MoodSpeedSmoother moodSpeed; // 喂给引擎的 5 秒平滑速度（DIP/s）
     double moodPrevCursorX = 0.0;
     double moodPrevCursorY = 0.0;
     double moodPrevCursorMs = -1.0;
@@ -1012,9 +1013,14 @@ struct App {
         if (!in) return;
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         moodStats = cat::MoodStats::parse(text);
+        // 本函数必须在 loadPrefs 之后调用：setPreset 会重置精力，否则存档被覆盖。
+        if (moodStats.hasMoodState) mood.restoreState(moodStats.moodState);
     }
 
-    bool saveMoodStats() const {
+    bool saveMoodStats() {
+        // 存档时顺手补上当前情绪，重启后猫「记得」刚才多累、多好奇。
+        moodStats.moodState = mood.state();
+        moodStats.hasMoodState = true;
         const std::wstring path = moodStatsPath();
         const std::wstring tempPath = path + L".tmp";
         const std::string data = moodStats.serialize();
@@ -2407,14 +2413,17 @@ struct App {
         moodTickAccum = std::fmod(moodTickAccum, 1.0);
         // 光标停住后速度 EWMA 必须回落，否则能量会被最后一段快速移动一直抬高。
         if (moodPrevCursorMs >= 0.0 && now - moodPrevCursorMs > 200.0) cursorSpeedEwma *= 0.6;
+        // 5 秒滑动平均 + 1200 DIP/s 上限：1 Hz 采样会撞上「动/停」相位，
+        // 单个甩手尖峰就能把精力、好奇顶满，之后的曲线全是噪声。
+        const double speed = moodSpeed.push(cursorSpeedEwma);
         // 1 Hz 采样整分钟，统计才能在整分钟边界给出真实平均值与活跃秒数。
-        const double activity = std::clamp(cursorSpeedEwma / 400.0, 0.0, 1.0);
+        const double activity = std::clamp(speed / 400.0, 0.0, 1.0);
         moodMinuteSpeedSum += activity;
         moodMinuteActiveSec += activity > 0.05 ? 1.0 : 0.0;
         ++moodMinuteSamples;
 
         cat::MoodInputs in;
-        in.cursorSpeedDipPerSec = cursorSpeedEwma;
+        in.cursorSpeedDipPerSec = speed;
         in.idleSeconds = (now - lastMoveMs) / 1000.0;
         in.catDistDip = catDistDip;
         in.hourActivity = moodStats.hour[static_cast<size_t>(lt.wHour)];
@@ -2439,7 +2448,7 @@ struct App {
                 logf("mood clip=%s ok=%d e=%.2f s=%.2f c=%.2f a=%.2f idle=%.0f speed=%.0f hour=%d act=%.2f",
                      cat::CatClips::instance().meta(next).name, ok ? 1 : 0,
                      mood.state().energy, mood.state().sleepiness, mood.state().curiosity,
-                     mood.state().affection, in.idleSeconds, cursorSpeedEwma, in.localHour,
+                     mood.state().affection, in.idleSeconds, speed, in.localHour,
                      in.hourActivity);
             }
         }

@@ -38,6 +38,30 @@ struct MoodState {
 
 inline double moodClamp01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
 
+// 光标速度的 5 秒滑动平均（1 Hz 采样）。单点采样会撞上「动/停」相位，一个 2000 DIP/s
+// 的甩手尖峰就能把精力、好奇直接顶满；这里同时把输入钳到 1200 DIP/s。
+struct MoodSpeedSmoother {
+    static constexpr int kWindow = 5;
+
+    double push(double dipPerSec) {
+        const double v = std::clamp(dipPerSec, 0.0, 1200.0);
+        if (!primed) {
+            buf.fill(v); // 启动时用第一个样本填满，避免前 5 秒被 0 拉低
+            primed = true;
+        }
+        buf[static_cast<size_t>(pos)] = v;
+        pos = (pos + 1) % kWindow;
+        double sum = 0.0;
+        for (double x : buf) sum += x;
+        return sum / kWindow;
+    }
+
+private:
+    std::array<double, kWindow> buf{};
+    int pos = 0;
+    bool primed = false;
+};
+
 class MoodEngine {
 public:
     static constexpr size_t kClipCount = static_cast<size_t>(ClipId::Count);
@@ -49,23 +73,26 @@ public:
     MoodPreset preset() const { return preset_; }
     const MoodState& state() const { return st_; }
 
+    // 重启后接着上次的情绪，而不是每次启动都从 0.6/0.2/0.5/0.5 重来。
+    void restoreState(const MoodState& s) { st_ = s; }
+
     void tick(const MoodInputs& in, double dt) {
         if (dt <= 0.0) return;
         const double night = (in.localHour >= 23 || in.localHour <= 6) ? 1.0 : 0.0;
         const double speed = in.cursorSpeedDipPerSec;
+        // 作息加权：这个小时你通常在忙 → 猫闲下来也更有精神、更不容易困；通常不在 → 反之。
+        // 以前只给精力 ±0.001/s，等于装饰。以 0.15（典型办公活跃度）为中性，限制在 0.8–1.25。
+        const double habitGain = std::clamp(1.0 + (0.15 - in.hourActivity) * 0.8, 0.8, 1.25);
 
         // 精力：只要在用电脑就该有劲。旧参数（阈值 60、涨 0.012/跌 0.008）在正常办公的
         // 25–35% 活动秒数下是负的，日志里精力被压到 0，翻滚/追尾全抽不到。
-        double de = (speed > 30.0 ? 0.015 : -0.003) - 0.006 * night;
-        // Habitual activity for this hour nudges the resting energy baseline.
-        if (in.hourActivity > 0.5) de += 0.001;
-        else if (in.hourActivity < 0.1) de -= 0.001;
+        double de = (speed > 30.0 ? 0.015 : -0.003 * habitGain) - 0.006 * night;
         st_.energy = moodClamp01(st_.energy + de * dt);
         // 睡久不把体力耗到 0：否则挂一夜后猫以 0 体力醒来，头半分钟几乎抽不到动作。
         // 闸门仍需 energy < 0.35，所以「人走开就一直睡」不受影响。
         if (in.idleSeconds > 90.0) st_.energy = std::max(st_.energy, 0.30);
 
-        double ds = (in.idleSeconds > 5.0 ? 0.0025 : -0.020) + 0.010 * night;
+        double ds = (in.idleSeconds > 5.0 ? 0.0025 * habitGain : -0.020) + 0.010 * night;
         if (in.yarnGrabbed) ds -= 0.050;
         st_.sleepiness = moodClamp01(st_.sleepiness + ds * dt);
 
@@ -207,6 +234,9 @@ struct MoodStats {
     double idleEwmaSeconds = 0.0;
     double activeSecondsToday = 0.0;
     int day = 0;
+    // 上次退出时的四个慢变量。hasMoodState = false 表示旧文件没有这一行。
+    MoodState moodState{};
+    bool hasMoodState = false;
 
     void addMinute(int h, double activity01, double activeSeconds, int today) {
         rollover(today);
@@ -258,15 +288,22 @@ struct MoodStats {
         out += '\n';
         out += std::to_string(day);
         out += '\n';
+        // 第 5 行：情绪四变量。旧版本文件没有这一行，读取时按「无存档」处理。
+        if (hasMoodState) {
+            snprintf(buf, sizeof(buf), "%.3f %.3f %.3f %.3f", moodState.energy,
+                     moodState.sleepiness, moodState.curiosity, moodState.affection);
+            out += buf;
+            out += '\n';
+        }
         return out;
     }
 
     static MoodStats parse(const std::string& text) {
         MoodStats s;
         size_t pos = 0;
-        std::string lines[4];
+        std::string lines[5];
         int n = 0;
-        while (n < 4 && pos <= text.size()) {
+        while (n < 5 && pos <= text.size()) {
             size_t nl = text.find('\n', pos);
             lines[n++] = text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
             if (nl == std::string::npos) break;
@@ -297,6 +334,35 @@ struct MoodStats {
         s.idleEwmaSeconds = std::clamp(toDouble(lines[1]), 0.0, 86400.0);
         s.activeSecondsToday = std::clamp(toDouble(lines[2]), 0.0, 86400.0);
         s.day = static_cast<int>(std::clamp(toDouble(lines[3]), 0.0, 99999999.0));
+        // 情绪行可选：旧文件缺失或写坏都退回默认值，不影响启动。
+        {
+            // 有非数值就当整行作废：宁可回到默认情绪，也不要 restore 成 0/0/0/0。
+            auto numOk = [](const std::string& t, double& out) {
+                try {
+                    out = std::stod(t);
+                } catch (...) {
+                    return false;
+                }
+                return std::isfinite(out);
+            };
+            double v[4] = {};
+            int idx = 0;
+            size_t i = 0;
+            while (i < lines[4].size() && idx < 4) {
+                while (i < lines[4].size() && lines[4][i] == ' ') ++i;
+                if (i >= lines[4].size()) break;
+                size_t j = lines[4].find(' ', i);
+                if (j == std::string::npos) j = lines[4].size();
+                if (!numOk(lines[4].substr(i, j - i), v[idx])) break;
+                ++idx;
+                i = j;
+            }
+            if (idx == 4) {
+                s.moodState = MoodState{moodClamp01(v[0]), moodClamp01(v[1]),
+                                        moodClamp01(v[2]), moodClamp01(v[3])};
+                s.hasMoodState = true;
+            }
+        }
         return s;
     }
 };

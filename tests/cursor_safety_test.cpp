@@ -1163,6 +1163,62 @@ void testMoodHourActivityFeedback() {
     a.idleSeconds = 600.0; // 远超典型闲置 3 倍 → 判定离开
     away.tick(a, 1.0);
     CHECK(name, away.state().curiosity < cat::MoodEngine{}.state().curiosity);
+
+    // 安静时段（这个小时你从不在）比忙碌时段更容易困。
+    cat::MoodEngine sleepQuiet, sleepBusy;
+    for (int i = 0; i < 60; ++i) {
+        sleepQuiet.tick(q, 1.0);
+        sleepBusy.tick(b, 1.0);
+    }
+    CHECK(name, sleepQuiet.state().sleepiness > sleepBusy.state().sleepiness);
+}
+
+void testMoodSpeedSmoothing() {
+    const char* name = "mood-speed-smoothing";
+    cat::MoodSpeedSmoother fresh;
+    CHECK(name, fresh.push(3000.0) == 1200.0); // 启动时无历史，按当前值钳制
+    cat::MoodSpeedSmoother s;
+    double v = 0.0;
+    // 稳态 100 DIP/s 后一次 5000 DIP/s 的甩手：钳到 1200，也只占窗口的 1/5
+    for (int i = 0; i < 10; ++i) v = s.push(100.0);
+    CHECK(name, std::fabs(v - 100.0) < 0.5);
+    v = s.push(5000.0);
+    CHECK(name, v > 100.0 && v < 400.0);
+    // 绝对上限：整窗都是尖峰也只有 1200
+    for (int i = 0; i < 5; ++i) v = s.push(5000.0);
+    CHECK(name, v <= 1200.0);
+    // 突然停手：5 秒内还有残余，之后归零（相位抖动不该瞬间断电）
+    for (int i = 0; i < 5; ++i) v = s.push(100.0);
+    v = s.push(0.0);
+    CHECK(name, v > 50.0 && v < 100.0);
+    for (int i = 0; i < 5; ++i) v = s.push(0.0);
+    CHECK(name, v == 0.0);
+}
+
+void testMoodStatsPersistsMoodState() {
+    const char* name = "mood-stats-persist-mood";
+    cat::MoodStats s;
+    s.moodState = cat::MoodState{0.31, 0.77, 0.12, 0.44};
+    s.hasMoodState = true;
+    const cat::MoodStats r = cat::MoodStats::parse(s.serialize());
+    CHECK(name, r.hasMoodState);
+    CHECK(name, std::fabs(r.moodState.energy - 0.31) < 0.01);
+    CHECK(name, std::fabs(r.moodState.sleepiness - 0.77) < 0.01);
+    CHECK(name, std::fabs(r.moodState.curiosity - 0.12) < 0.01);
+    CHECK(name, std::fabs(r.moodState.affection - 0.44) < 0.01);
+
+    // 旧版 4 行文件：不报错，也不拿默认值覆盖引擎。
+    const cat::MoodStats old = cat::MoodStats::parse("0.1 0.2\n12.0\n300.0\n20261230\n");
+    CHECK(name, !old.hasMoodState);
+    CHECK(name, old.day == 20261230);
+
+    // 写坏的第五行同样退回「无存档」
+    CHECK(name, !cat::MoodStats::parse("0\n0\n0\n0\nnan nan\n").hasMoodState);
+
+    cat::MoodEngine e;
+    e.restoreState(cat::MoodState{0.9, 0.1, 0.8, 0.7});
+    CHECK(name, std::fabs(e.state().curiosity - 0.8) < 1e-9);
+    CHECK(name, std::fabs(e.state().sleepiness - 0.1) < 1e-9);
 }
 
 void testMoodStatsRoundTrip() {
@@ -1484,6 +1540,8 @@ int main() {
     testMoodCooldownBlocksRepeat();
     testMoodPresetActionGap();
     testMoodHourActivityFeedback();
+    testMoodSpeedSmoothing();
+    testMoodStatsPersistsMoodState();
     testMoodStatsRoundTrip();
     testMoodStatsCorruptInputIsSilent();
     testMoodStatsCountsRealActiveSeconds();

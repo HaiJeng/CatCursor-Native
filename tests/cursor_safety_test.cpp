@@ -1242,6 +1242,43 @@ void testPrefsRoundTripKeepsMoodPreset() {
     }
 }
 
+void testIdleActionRejectedWhileWalking() {
+    const char* name = "idle-action-rejected-while-walking";
+    cat::CatController c(500.0, 400.0, 0.78, false);
+    c.setBounds(2560.0, 1440.0);
+    double t = 5000.0;
+    for (int i = 0; i < 20; ++i) { t += 16.0; c.update(0.016, t); }
+    bool sawWalk = false;
+    for (int i = 1; i <= 40; ++i) {
+        t += 16.0;
+        c.pointerMove(500.0 + i * 6.0, 400.0, t);
+        if (std::strcmp(c.update(0.016, t).state, "walk") == 0) sawWalk = true;
+    }
+    CHECK(name, sawWalk); // 前提：猫确实在走路，否则断言没有意义
+    CHECK(name, !c.requestIdleAction(cat::ClipId::GroomPaw, 0.22));
+}
+
+void testCursorGapPushesCatAway() {
+    const char* name = "cursor-gap-pushes-cat-away";
+    cat::CatController plain(500.0, 400.0, 0.78, false);
+    cat::CatController gapped(500.0, 400.0, 0.78, false);
+    plain.setBounds(2560.0, 1440.0);
+    gapped.setBounds(2560.0, 1440.0);
+    gapped.setCursorGapDip(120.0);
+    double t = 6000.0;
+    double plainY = 0.0;
+    double gappedY = 0.0;
+    for (int i = 0; i < 120; ++i) {
+        t += 16.0;
+        plain.pointerMove(800.0, 500.0, t);
+        gapped.pointerMove(800.0, 500.0, t);
+        plainY = plain.update(0.016, t).y;
+        gappedY = gapped.update(0.016, t).y;
+    }
+    // 大号系统指针：猫整体后退，屏幕上更靠下（指针在热点右上，字形向右下扩展）。
+    CHECK(name, gappedY > plainY + 60.0);
+}
+
 } // namespace
 
 int main() {
@@ -1291,6 +1328,8 @@ int main() {
     testMoodStatsEwmaBounds();
     testMoodDurationFormatting();
     testControllerRejectsIdleActionWhileBusy();
+    testIdleActionRejectedWhileWalking();
+    testCursorGapPushesCatAway();
     testPrefsRoundTripKeepsMoodPreset();
     if (g_failures) {
         std::cerr << g_failures << " assertion(s) failed\n";

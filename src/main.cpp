@@ -1892,12 +1892,36 @@ struct App {
         }
     }
 
+    // 大号系统指针会从热点向右下扩展，猫需要按它的额外占位后退（自定义指针是自绘的，不需要）。
+    double measureCursorGapDip() const {
+        if (cursorStyle != cat::CursorStyle::SystemNative) return 0.0;
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (!GetCursorInfo(&ci) || !ci.hCursor) return 0.0;
+        ICONINFO ii{};
+        if (!GetIconInfo(ci.hCursor, &ii)) return 0.0;
+        BITMAP bm{};
+        double px = 32.0;
+        if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm) == sizeof(bm)) {
+            px = static_cast<double>(std::max(bm.bmWidth, bm.bmHeight));
+        }
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        const double extraDip = px / std::max(dpiScale, 0.1) - 32.0;
+        return std::clamp(extraDip * 0.7, 0.0, 160.0);
+    }
+
+    void refreshCursorGap() {
+        if (ctrl) ctrl->setCursorGapDip(measureCursorGapDip());
+    }
+
     void ensureController(double dipX, double dipY, double now) {
         if (!ctrl) {
             ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false);
             ctrl->setBounds(viewW, viewH);
             ctrl->setFollowSpeed(followSpeed);
             ctrl->setFunAnimations(funAnimations);
+            ctrl->setCursorGapDip(measureCursorGapDip());
             lastTickMs = now - 16.0;
         }
     }
@@ -2312,8 +2336,9 @@ struct App {
         in.yarnGrabbed = yarnHeld;
         mood.tick(in, 1.0);
 
-        // Drags, yarn play and the fun-animation switch keep full control.
-        if (!funAnimations || dragging || yarnHeld || !ctrl) return;
+        // Drags, yarn play, the fun-animation switch and any recent cursor motion keep full control:
+        // 走路/奔跑时被换成舔爪这类原地动作，就会变成「只平移不动腿」。
+        if (!funAnimations || dragging || yarnHeld || !ctrl || in.idleSeconds < 2.0) return;
         const cat::ClipId next = mood.decide(now / 1000.0, moodRng);
         if (next != cat::ClipId::Count) ctrl->requestIdleAction(next, moodBlendFor(next));
     }
@@ -2918,6 +2943,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 g_app->checkFullscreen();
+                g_app->refreshCursorGap();
             }
             return 0;
         case WM_COMMAND:

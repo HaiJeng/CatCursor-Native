@@ -178,7 +178,7 @@ public:
     void pointerMove(double x, double y, double nowMs) {
         if (!std::isfinite(x) || !std::isfinite(y)) return;
         x = clamp(x, 0.0, PA_);
-        y = clamp(y, 0.0, Uq_);
+        y = clamp(y, 0.0, Uq_) + cursorGapDip_;
         double dist = std::hypot(x - RA_.x, y - RA_.y);
         double dtMs = RA_.hasT ? (nowMs - RA_.t) : 1e9;
         if (dtMs < 0.0) nowMs = RA_.t;
@@ -203,6 +203,11 @@ public:
         bA_.d += clamp(S, -600.0, 600.0);
         bA_.dir = (S >= 0.0) ? 1.0 : -1.0;
         bA_.until = std::max(bA_.until, std::min(nowMs, lV_ + 100.0) + TUNE_ROLL_QUIET * 1000.0);
+    }
+
+    // 大号系统指针从热点向右下扩展；把跟踪点按它的额外占位后移，猫就不会被指针压住。
+    void setCursorGapDip(double gapDip) {
+        cursorGapDip_ = (gapDip > 0.0 && std::isfinite(gapDip)) ? gapDip : 0.0;
     }
 
     void setFollowSpeed(int speedVal) {
@@ -1254,6 +1259,8 @@ public:
     bool requestIdleAction(ClipId next, double blendDur) {
         if (next == ClipId::Count) return false;
         if (pA_.name != ClipId::Idle && pA_.name != ClipId::Sit) return false;
+        if (Z_.active) return false; // 正在走路/奔跑：换动作会让身体平移、腿却不动
+        if (RA_.hasT && lV_ - RA_.t < 2000.0) return false; // 指针刚动过，等它真正停下来
         switchState(next, blendDur);
         nA_ = ClipId::Idle;
         WA_ = 0.0;
@@ -2091,6 +2098,7 @@ private:
     double GA_ = 1.0;
     bool kA_ = false;
     double PA_ = 1e30, Uq_ = 1e30;
+    double cursorGapDip_ = 0.0;
 
     // Pointer & shake state
     struct { double x = 0, y = 0, t = 0; bool hasT = false, seen = false; std::vector<HistPt> hist; } RA_;

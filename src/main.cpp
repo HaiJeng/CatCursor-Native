@@ -2310,6 +2310,8 @@ struct App {
         if (!hasPrevPt || prevPt.x != pt.x || prevPt.y != pt.y) {
             hasPrevPt = true;
             prevPt = pt;
+            // 指针重新动起来 = 上一次打盹结束，这里采一次真实闲置长度。
+            moodStats.sampleIdle((now - lastMoveMs) / 1000.0);
             lastMoveMs = now;
             lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
             updateMonitorFor(pt);
@@ -2394,10 +2396,6 @@ struct App {
             moodMinuteSpeedSum = 0.0;
             moodMinuteActiveSec = 0.0;
             moodMinuteSamples = 0;
-            const double idleSec = (now - lastMoveMs) / 1000.0;
-            moodStats.idleEwmaSeconds = (moodStats.idleEwmaSeconds <= 0.0)
-                ? idleSec
-                : moodStats.idleEwmaSeconds + (idleSec - moodStats.idleEwmaSeconds) * 0.1;
         }
         if (moodStatsSaveAccum >= 300.0) {
             moodStatsSaveAccum = 0.0;
@@ -2431,10 +2429,13 @@ struct App {
         const cat::ClipId next = mood.decide(now / 1000.0, moodRng);
         if (next != cat::ClipId::Count) {
             const bool ok = ctrl->requestIdleAction(next, moodBlendFor(next));
-            // 只在「选的动作」或「是否被接受」变化时记一行，整夜睡觉不会刷日志。
-            if (static_cast<int>(next) != lastLogClip || ok != lastLogOk) {
-                lastLogClip = static_cast<int>(next);
-                lastLogOk = ok;
+            // 只在「换动作」或「刚被接受」时记一行：整夜睡觉时每秒一次的
+            // lieDown 请求会在 ok=1/0 之间反复跳，按 ok 变化记会刷爆日志。
+            const bool changed = static_cast<int>(next) != lastLogClip;
+            const bool becameAccepted = ok && !lastLogOk;
+            lastLogClip = static_cast<int>(next);
+            lastLogOk = ok;
+            if (changed || becameAccepted) {
                 logf("mood clip=%s ok=%d e=%.2f s=%.2f c=%.2f a=%.2f idle=%.0f speed=%.0f hour=%d act=%.2f",
                      cat::CatClips::instance().meta(next).name, ok ? 1 : 0,
                      mood.state().energy, mood.state().sleepiness, mood.state().curiosity,
@@ -2454,10 +2455,10 @@ struct App {
         const double inputAge = GetLastInputInfo(&li)
             ? static_cast<double>(GetTickCount() - li.dwTime) / 1000.0 : -1.0;
         logf("sample state=%s tier=%d pos=(%.0f,%.0f)dip speed=%.0f idle=%.1f away=%.0f "
-             "input=%.1fs wheel=%d",
+             "input=%.1fs wheel=%d dpi=%.2f",
              p.state, ctrl ? ctrl->motionTier() : -1, p.hotX, p.hotY, cursorSpeedEwma,
              (now - lastMoveMs) / 1000.0, p.away / std::max(dpiScale, 0.1), inputAge,
-             devLogWheel);
+             devLogWheel, dpiScale);
         devLogWheel = 0;
     }
 
@@ -4663,9 +4664,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (!app.selfTest) app.loadMoodStats();
     if (devLogEnabled) {
         app.openDevLog();
-        app.logf("start v%s dpi=%.2f prefs[coat=%s size=%d fps=%d cursor=%d mood=%d dist=%d] "
+        app.logf("start v%s prefs[coat=%s size=%d fps=%d cursor=%d mood=%d dist=%d] "
                  "stats[day=%d active=%.0f idle=%.1f]",
-                 cat::kAppVersion, app.dpiScale, app.coatNameStr(), app.sizeVal, app.fpsCap,
+                 cat::kAppVersion, app.coatNameStr(), app.sizeVal, app.fpsCap,
                  static_cast<int>(app.cursorStyle), app.moodPreset, app.cursorDistDip,
                  app.moodStats.day, app.moodStats.activeSecondsToday, app.moodStats.idleEwmaSeconds);
     }

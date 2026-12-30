@@ -1249,6 +1249,52 @@ void testMoodAffectionNotPinnedAtFull() {
     CHECK(name, awayE.state().affection < 0.05);
 }
 
+void testMoodStaysAliveDuringIntermittentUse() {
+    const char* name = "mood-alive-during-use";
+    // 典型的办公节奏：动 3 秒、停 7 秒，连续 10 分钟。旧参数（阈值 60、涨 0.012/跌 0.008、
+    // 好奇要求 >200）在这条曲线下会把精力和好奇压成 0，翻滚/追尾权重全归零。
+    cat::MoodEngine e;
+    cat::MoodInputs moving;
+    moving.cursorSpeedDipPerSec = 150.0;
+    moving.catDistDip = 60.0;
+    moving.idleSeconds = 0.0;
+    moving.localHour = 14;
+    cat::MoodInputs typing = moving; // 手停但人还在（键盘活动），不算离开
+    typing.cursorSpeedDipPerSec = 0.0;
+    typing.idleSeconds = 0.5;
+    for (int i = 0; i < 60; ++i) {
+        for (int k = 0; k < 3; ++k) e.tick(moving, 1.0);
+        for (int k = 0; k < 7; ++k) e.tick(typing, 1.0);
+    }
+    CHECK(name, e.state().energy > 0.6);
+    CHECK(name, e.state().curiosity > 0.3);
+    // 反过来：真的走开，10 分钟内必须掉到睡觉闸门以下
+    cat::MoodInputs gone = typing;
+    gone.idleSeconds = 600.0;
+    gone.catDistDip = 1e9;
+    for (int i = 0; i < 600; ++i) e.tick(gone, 1.0);
+    CHECK(name, e.state().energy <= 0.31);
+    CHECK(name, e.state().sleepiness > 0.8);
+}
+
+void testMoodIdleEwmaTracksRealPauses() {
+    const char* name = "mood-idle-ewma-sample";
+    cat::MoodStats s;
+    // 常态：停 4 秒就动
+    for (int i = 0; i < 20; ++i) s.sampleIdle(4.0);
+    CHECK(name, std::fabs(s.idleEwmaSeconds - 4.0) < 0.2);
+    // 一次很长的离开不能把「平均闲置」拉到几分钟
+    s.sampleIdle(7200.0);
+    CHECK(name, std::fabs(s.idleEwmaSeconds - 4.0) < 0.2);
+    // 一次正常的较长停顿会把它抬起来，但不会失控
+    s.sampleIdle(60.0);
+    CHECK(name, s.idleEwmaSeconds > 8.0 && s.idleEwmaSeconds < 40.0);
+    // 0.3 秒的抖动不算一次打盹
+    const double before = s.idleEwmaSeconds;
+    s.sampleIdle(0.3);
+    CHECK(name, s.idleEwmaSeconds == before);
+}
+
 void testMoodSleepKeepsSomeEnergy() {
     const char* name = "mood-sleep-keeps-energy";
     cat::MoodEngine e;
@@ -1443,6 +1489,8 @@ int main() {
     testMoodStatsCountsRealActiveSeconds();
     testMoodStatsDayRollsOverImmediately();
     testMoodSleepKeepsSomeEnergy();
+    testMoodStaysAliveDuringIntermittentUse();
+    testMoodIdleEwmaTracksRealPauses();
     testMoodAffectionNotPinnedAtFull();
     testMoodStatsNewDayResetsToday();
     testMoodStatsEwmaBounds();

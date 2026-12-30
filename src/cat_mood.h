@@ -54,10 +54,12 @@ public:
         const double night = (in.localHour >= 23 || in.localHour <= 6) ? 1.0 : 0.0;
         const double speed = in.cursorSpeedDipPerSec;
 
-        double de = (speed > 60.0 ? 0.012 : -0.008) - 0.006 * night;
+        // 精力：只要在用电脑就该有劲。旧参数（阈值 60、涨 0.012/跌 0.008）在正常办公的
+        // 25–35% 活动秒数下是负的，日志里精力被压到 0，翻滚/追尾全抽不到。
+        double de = (speed > 30.0 ? 0.015 : -0.003) - 0.006 * night;
         // Habitual activity for this hour nudges the resting energy baseline.
-        if (in.hourActivity > 0.5) de += 0.002;
-        else if (in.hourActivity < 0.1) de -= 0.002;
+        if (in.hourActivity > 0.5) de += 0.001;
+        else if (in.hourActivity < 0.1) de -= 0.001;
         st_.energy = moodClamp01(st_.energy + de * dt);
         // 睡久不把体力耗到 0：否则挂一夜后猫以 0 体力醒来，头半分钟几乎抽不到动作。
         // 闸门仍需 energy < 0.35，所以「人走开就一直睡」不受影响。
@@ -69,7 +71,9 @@ public:
 
         // A stretch well past the user's typical idle length means "away": disengage faster.
         const double away = (in.idleEwmaSeconds > 0.0 && in.idleSeconds > in.idleEwmaSeconds * 3.0) ? 2.0 : 1.0;
-        st_.curiosity = moodClamp01(st_.curiosity + (speed > 200.0 ? 0.010 : -0.006 * away) * dt);
+        // 好奇：跟着「你在用电脑」走。旧阈值要求速度 > 200（快速甩手）才涨，导致好奇长期是 0，
+        // 而翻滚/追尾巴都以好奇为权重，于是那几个动作永远抽不到。
+        st_.curiosity = moodClamp01(st_.curiosity + (speed > 30.0 ? 0.010 : -0.003 * away) * dt);
         // 黏人：指针在猫身边且在动，才算「你在陪它玩」。涨跌同速——以前涨 0.020、跌 0.004（5:1），
         // 只要还在用鼠标就永远涨得过跌，于是被钉死在 100%，怎么等都不掉。
         const bool playing = in.catDistDip < 220.0 && speed > 60.0;
@@ -219,6 +223,15 @@ struct MoodStats {
             activeSecondsToday = 0.0;
             day = today;
         }
+    }
+
+    // 一次「停下来又动」= 一次真实打盹。按次采样远比每分钟抽一帧准：
+    // 之前每分钟抽一次瞬时闲置，一次 7 分钟离开就把「平均闲置」拉到几分钟下不来。
+    void sampleIdle(double seconds) {
+        if (!(seconds > 0.5) || seconds > 300.0) return; // 超过 5 分钟算离开，不算习惯性打盹
+        idleEwmaSeconds = (idleEwmaSeconds <= 0.0)
+            ? seconds
+            : idleEwmaSeconds + (seconds - idleEwmaSeconds) * 0.15;
     }
 
     static int todayStamp() {

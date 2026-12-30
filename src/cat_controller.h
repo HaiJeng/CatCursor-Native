@@ -177,8 +177,8 @@ public:
 
     void pointerMove(double x, double y, double nowMs) {
         if (!std::isfinite(x) || !std::isfinite(y)) return;
-        x = clamp(x, 0.0, PA_);
-        y = clamp(y, 0.0, Uq_) + cursorGapDip_;
+        x = clamp(x, 0.0, PA_) + cursorGapDip_;
+        y = clamp(y, 0.0, Uq_) - cursorGapDip_;
         double dist = std::hypot(x - RA_.x, y - RA_.y);
         double dtMs = RA_.hasT ? (nowMs - RA_.t) : 1e9;
         if (dtMs < 0.0) nowMs = RA_.t;
@@ -205,9 +205,14 @@ public:
         bA_.until = std::max(bA_.until, std::min(nowMs, lV_ + 100.0) + TUNE_ROLL_QUIET * 1000.0);
     }
 
-    // 大号系统指针从热点向右下扩展；把跟踪点按它的额外占位后移，猫就不会被指针压住。
+    // 大号系统指针从热点向右下铺开；把跟踪点朝右下挪，猫就整体让到指针的右上方。
     void setCursorGapDip(double gapDip) {
         cursorGapDip_ = (gapDip > 0.0 && std::isfinite(gapDip)) ? gapDip : 0.0;
+    }
+
+    // 用户手动加的「与指针的距离」：直接加到猫的站位距离上（伸爪距离不变）。
+    void setCursorDistanceDip(double distDip) {
+        cursorDistDip_ = std::isfinite(distDip) ? std::max(0.0, distDip) : 0.0;
     }
 
     void setFollowSpeed(int speedVal) {
@@ -1298,6 +1303,10 @@ private:
 
     inline double wq(double x) const { return x / GA_; }
     inline double Bq(double y) const { return y / (GA_ * DV); }
+    // 猫站立的距离：伸爪距离 + 用户设置（DIP 换算到世界坐标的竖直方向）。
+    inline double standoff() const {
+        return oA_ + cursorDistDip_ / (std::max(GA_, 0.1) * DV);
+    }
     inline double toScrX(double x) const { return x * GA_; }
     inline double toScrY(double z) const { return z * GA_ * DV; }
 
@@ -1740,8 +1749,8 @@ private:
             double d = std::hypot(x, gA); if (d < 1e-9) d = 1.0;
             double TA = std::min(1.0, 700.0 * dt / d);
             t_.x += x * TA; t_.z += gA * TA;
-        } else if (m > oA_) {
-            double x = m - oA_, gA;
+        } else if (m > standoff()) {
+            double x = m - standoff(), gA;
             if (w_.active) {
                 if (isClassicFollow()) {
                     w_.max = std::max(w_.max, x / 0.35);
@@ -1778,10 +1787,10 @@ private:
             m = std::hypot(S, U); if (m < 1e-6) m = 1e-6;
             double x = std::sin(q_), gA = std::cos(q_);
             double TA = (m < 0.45 * oA_) ? 1.0 : ss(-0.1, 0.7, (S * x + U * gA) / m);
-            double NA = S - oA_ * x, Cq = U - oA_ * gA;
+            double NA = S - standoff() * x, Cq = U - standoff() * gA;
             double K = std::hypot(NA, Cq);
             double denom = std::hypot(NA, Cq * FQ); if (denom < 1e-9) denom = 1.0;
-            double sA = 200.0 * (K / denom) * TA * (1.0 - 0.92 * ss(260.0, 700.0, D)) * (m < oA_ + 0.5 ? 1.0 : 0.4) * (P_ ? 0.15 : 1.0);
+            double sA = 200.0 * (K / denom) * TA * (1.0 - 0.92 * ss(260.0, 700.0, D)) * (m < standoff() + 0.5 ? 1.0 : 0.4) * (P_ ? 0.15 : 1.0);
             double dA = ss(4.0, 13.0, L_) * (1.0 - ss(95.0, 125.0, D));
             double proj = vel.x * x + vel.z * gA;
             double KA = (1.0 - 0.85 * dA * ss(4.0, 25.0, -proj)) * std::min(K * (1.0 - std::exp(-dt / 0.06)), sA * dt);
@@ -2099,6 +2108,7 @@ private:
     bool kA_ = false;
     double PA_ = 1e30, Uq_ = 1e30;
     double cursorGapDip_ = 0.0;
+    double cursorDistDip_ = 0.0;
 
     // Pointer & shake state
     struct { double x = 0, y = 0, t = 0; bool hasT = false, seen = false; std::vector<HistPt> hist; } RA_;

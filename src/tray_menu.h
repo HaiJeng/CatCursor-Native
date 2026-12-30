@@ -37,6 +37,7 @@ public:
         int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 3=LaserDot, 4=Dot
         int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
         int followSpeed = 100;     // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
+        int cursorDistDip = 0;     // 0..160 extra gap between cat and pointer, in DIP
         int fpsCap = 0;            // 0=Auto, 60, 30
         int langMode = 0;          // 0=Auto, 1=Zh, 2=En
         bool isEnglish = false;    // resolved display language
@@ -59,6 +60,7 @@ public:
     using ActionCallback      = std::function<void(UINT cmdId, bool closeAfter)>;
     using OpacityCallback     = std::function<void(int pct, bool saveNow)>;
     using FollowSpeedCallback = std::function<void(int speedVal, bool saveNow)>;
+    using CursorDistCallback  = std::function<void(int dip, bool saveNow)>;
     using StateGetter         = std::function<State()>;
 
     struct CmdIds {
@@ -152,6 +154,11 @@ public:
             int finalSpd = getState_ ? getState_().followSpeed : 100;
             onFollowSpeed_(finalSpd, true);
         }
+        if (wasOpen && cursorDistDirty_ && onCursorDist_) {
+            cursorDistDirty_ = false;
+            int finalDist = getState_ ? getState_().cursorDistDip : 0;
+            onCursorDist_(finalDist, true);
+        }
         closeSubmenu();
         destroySurface(mainSurf_);
         releaseSharedResources();
@@ -196,7 +203,8 @@ public:
     bool open(HINSTANCE hInst, POINT anchorPt, const RECT& workRect, double dpiScale,
               const CmdIds& ids, StateGetter getter, ActionCallback onAction, bool excludeCapture,
               bool showVisible = true, OpacityCallback onOpacity = nullptr,
-              FollowSpeedCallback onFollowSpeed = nullptr) {
+              FollowSpeedCallback onFollowSpeed = nullptr,
+              CursorDistCallback onCursorDist = nullptr) {
         close();
         dismissedByTrayMs_ = 0;
         hInst_ = hInst;
@@ -205,8 +213,10 @@ public:
         onAction_ = std::move(onAction);
         onOpacity_ = std::move(onOpacity);
         onFollowSpeed_ = std::move(onFollowSpeed);
+        onCursorDist_ = std::move(onCursorDist);
         opacityDirty_ = false;
         followSpeedDirty_ = false;
+        cursorDistDirty_ = false;
         excludeCapture_ = excludeCapture;
         showVisible_ = showVisible;
         workRect_ = workRect;
@@ -640,6 +650,11 @@ private:
                             int curSpd = getState_ ? getState_().followSpeed : 100;
                             onFollowSpeed_(curSpd, true);
                         }
+                        if (cursorDistDirty_ && onCursorDist_) {
+                            cursorDistDirty_ = false;
+                            int curDist = getState_ ? getState_().cursorDistDip : 0;
+                            onCursorDist_(curDist, true);
+                        }
                     }
                     if (subPressed_ != -1) {
                         subPressed_ = -1;
@@ -928,6 +943,10 @@ private:
             addRadio(ids_.followReset,   100, 7, L"恢复默认 (1.0×)",     L"Reset to 1.0×");
             addRadio(ids_.followClassic,   2, 7, L"经典跟手",            L"Classic");
             addDiv();
+            addHdr(L"与指针的距离", L"Gap from Pointer");
+            subItems_.push_back({itemX, y, itemW, 34.0, RowKind::Slider, IconId::None, 0, 0, 9, false, L"", L""});
+            y += 34.0;
+            addDiv();
             addHdr(L"拖动毛线球", L"Drag Yarn Ball");
             addRadio(ids_.yarnHideFile, 1, 3, L"拖动文件时隐藏", L"Hide on File Drag");
             addRadio(ids_.yarnAlways,   0, 3, L"始终显示",       L"Always Show");
@@ -1101,11 +1120,21 @@ private:
         return std::clamp(raw, 50, 300);
     }
 
+    static int cursorDistFromSliderX(const MenuRow& it, double dipX) {
+        // 0..160 DIP, snapped to 4 DIP so the thumb does not jitter.
+        int raw = static_cast<int>(std::lround(sliderFracFromX(it, dipX) * 160.0 / 4.0)) * 4;
+        return std::clamp(raw, 0, 160);
+    }
+
     void applySliderDrag(const MenuRow& it, double dipX, bool saveNow) {
         if (it.subIdx == 7) {
             int spd = followSpeedFromSliderX(it, dipX);
             followSpeedDirty_ = !saveNow;
             if (onFollowSpeed_) onFollowSpeed_(spd, saveNow);
+        } else if (it.subIdx == 9) {
+            int dist = cursorDistFromSliderX(it, dipX);
+            cursorDistDirty_ = !saveNow;
+            if (onCursorDist_) onCursorDist_(dist, saveNow);
         } else {
             int pct = opacityFromSliderX(it, dipX);
             opacityDirty_ = !saveNow;
@@ -1625,6 +1654,7 @@ private:
             }
             if (it.kind == RowKind::Slider) {
                 bool isSpeed = (it.subIdx == 7);
+                bool isDist = (it.subIdx == 9);
                 double frac = 1.0;
                 wchar_t valBuf[24]{};
                 if (isSpeed) {
@@ -1635,6 +1665,14 @@ private:
                         wcscpy_s(valBuf, st.isEnglish ? L"Classic" : L"经典");
                     } else {
                         swprintf_s(valBuf, L"%.1f\x00D7", spd / 100.0);
+                    }
+                } else if (isDist) {
+                    int d = std::clamp(st.cursorDistDip, 0, 160);
+                    frac = static_cast<double>(d) / 160.0;
+                    if (d == 0) {
+                        wcscpy_s(valBuf, st.isEnglish ? L"Default" : L"默认");
+                    } else {
+                        swprintf_s(valBuf, L"+%d", d);
                     }
                 } else {
                     int pct = std::clamp(st.opacityPct, 20, 100);
@@ -1840,6 +1878,7 @@ private:
     ActionCallback onAction_;
     OpacityCallback onOpacity_;
     FollowSpeedCallback onFollowSpeed_;
+    CursorDistCallback onCursorDist_;
     RECT workRect_{};
     bool excludeCapture_ = false;
     bool useNativeAcrylic_ = false;
@@ -1847,6 +1886,7 @@ private:
     bool subDraggingSlider_ = false;
     bool opacityDirty_ = false;
     bool followSpeedDirty_ = false;
+    bool cursorDistDirty_ = false;
 
     double dpi_ = 1.0;
     double padDip_ = 0.0;

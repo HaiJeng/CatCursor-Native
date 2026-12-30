@@ -833,6 +833,7 @@ struct App {
     int opacityPct = 100; // 20..100 continuous global opacity ceiling
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
     int followSpeed = cat::kFollowSpeedDefault; // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
+    int cursorDistDip = 0;                      // 0..160 extra gap between cat and pointer
     std::atomic<bool> updateCheckRunning{false};
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
@@ -1072,6 +1073,10 @@ struct App {
             moodPreset = mp;
             mood.setPreset(static_cast<cat::MoodPreset>(moodPreset));
         }
+        int cd = 0;
+        if (f >> cd && cd >= 0 && cd <= 160) {
+            cursorDistDip = cd;
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
@@ -1085,7 +1090,7 @@ struct App {
             (fadeOnTextSelect ? "1\n" : "0\n") + std::to_string(static_cast<int>(langMode)) + "\n" +
             std::to_string(opacityPct) + "\n" + std::to_string(followSpeed) + "\n" +
             (showPawprints ? "1\n" : "0\n") + (showPawPads ? "1\n" : "0\n") +
-            std::to_string(moodPreset) + "\n";
+            std::to_string(moodPreset) + "\n" + std::to_string(cursorDistDip) + "\n";
         HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return false;
@@ -1519,6 +1524,7 @@ struct App {
         st.cursorStyle = static_cast<int>(cursorStyle);
         st.yarnMode = static_cast<int>(yarnMode);
         st.followSpeed = static_cast<int>(followSpeed);
+        st.cursorDistDip = cursorDistDip;
         st.fpsCap = fpsCap;
         st.langMode = static_cast<int>(langMode);
         st.isEnglish = useEnglish();
@@ -1790,6 +1796,11 @@ struct App {
                 followSpeed = cat::normalizeFollowSpeed(spd);
                 if (ctrl) ctrl->setFollowSpeed(followSpeed);
                 if (saveNow) savePrefs();
+            },
+            [this](int dip, bool saveNow) {
+                cursorDistDip = std::clamp(dip, 0, 160);
+                if (ctrl) ctrl->setCursorDistanceDip(cursorDistDip);
+                if (saveNow) savePrefs();
             });
     }
 
@@ -1908,7 +1919,7 @@ struct App {
         if (ii.hbmMask) DeleteObject(ii.hbmMask);
         if (ii.hbmColor) DeleteObject(ii.hbmColor);
         const double extraDip = px / std::max(dpiScale, 0.1) - 32.0;
-        return std::clamp(extraDip * 0.7, 0.0, 160.0);
+        return std::clamp(extraDip * 0.6, 0.0, 140.0);
     }
 
     void refreshCursorGap() {
@@ -1922,6 +1933,7 @@ struct App {
             ctrl->setFollowSpeed(followSpeed);
             ctrl->setFunAnimations(funAnimations);
             ctrl->setCursorGapDip(measureCursorGapDip());
+            ctrl->setCursorDistanceDip(cursorDistDip);
             lastTickMs = now - 16.0;
         }
     }
@@ -3252,6 +3264,8 @@ int runRenderMenu(const std::wstring& outDir) {
     st.textFade = true;
     st.hideCapture = false;
     st.autoStart = true;
+    st.followSpeed = 130;
+    st.cursorDistDip = 96;
 
     std::vector<uint32_t> px;
     int w = 0, h = 0;

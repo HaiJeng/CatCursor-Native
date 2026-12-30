@@ -1227,10 +1227,12 @@ void testPrefsRoundTripKeepsMoodPreset() {
     {
         AppFixture f;
         f.app.moodPreset = 3;
+        f.app.cursorDistDip = 96;
         CHECK(name, f.app.savePrefs());
         auto loaded = std::make_unique<App>();
         loaded->loadPrefs();
         CHECK(name, loaded->moodPreset == 3);
+        CHECK(name, loaded->cursorDistDip == 96);
     }
     {
         std::ofstream out(backup.path, std::ios::trunc);
@@ -1239,6 +1241,7 @@ void testPrefsRoundTripKeepsMoodPreset() {
         auto legacy = std::make_unique<App>();
         legacy->loadPrefs();
         CHECK(name, legacy->moodPreset == 2); // 旧文件缺少该行 → 普通档
+        CHECK(name, legacy->cursorDistDip == 0); // 旧文件缺少该行 → 默认距离
     }
 }
 
@@ -1266,17 +1269,51 @@ void testCursorGapPushesCatAway() {
     gapped.setBounds(2560.0, 1440.0);
     gapped.setCursorGapDip(120.0);
     double t = 6000.0;
-    double plainY = 0.0;
-    double gappedY = 0.0;
+    double plainX = 0.0, plainY = 0.0;
+    double gappedX = 0.0, gappedY = 0.0;
     for (int i = 0; i < 120; ++i) {
         t += 16.0;
         plain.pointerMove(800.0, 500.0, t);
         gapped.pointerMove(800.0, 500.0, t);
-        plainY = plain.update(0.016, t).y;
-        gappedY = gapped.update(0.016, t).y;
+        auto a = plain.update(0.016, t);
+        auto b = gapped.update(0.016, t);
+        plainX = a.x; plainY = a.y;
+        gappedX = b.x; gappedY = b.y;
     }
-    // 大号系统指针：猫整体后退，屏幕上更靠下（指针在热点右上，字形向右下扩展）。
-    CHECK(name, gappedY > plainY + 60.0);
+    // 大号系统指针：字形向右下铺开，所以猫改到指针的右上方让位。
+    CHECK(name, gappedX > plainX + 40.0);
+    CHECK(name, gappedY < plainY - 40.0);
+}
+
+void testCursorDistanceSettingPushesCatAway() {
+    const char* name = "cursor-distance-setting";
+    cat::CatController nearC(500.0, 400.0, 0.78, false);
+    cat::CatController farC(500.0, 400.0, 0.78, false);
+    nearC.setBounds(2560.0, 1440.0);
+    farC.setBounds(2560.0, 1440.0);
+    farC.setCursorDistanceDip(120.0);
+    double t = 6000.0;
+    double nearD = 0.0;
+    double farD = 0.0;
+    for (int i = 0; i < 200; ++i) {
+        t += 16.0;
+        nearC.pointerMove(800.0, 500.0, t);
+        farC.pointerMove(800.0, 500.0, t);
+        auto a = nearC.update(0.016, t);
+        auto b = farC.update(0.016, t);
+        nearD = std::hypot(a.x - 800.0, a.y - 500.0);
+        farD = std::hypot(b.x - 800.0, b.y - 500.0);
+    }
+    CHECK(name, farD > nearD + 30.0);
+    // 关掉设置要能回到原样
+    farC.setCursorDistanceDip(0.0);
+    for (int i = 0; i < 200; ++i) {
+        t += 16.0;
+        farC.pointerMove(800.0, 500.0, t);
+        auto b = farC.update(0.016, t);
+        farD = std::hypot(b.x - 800.0, b.y - 500.0);
+    }
+    CHECK(name, std::fabs(farD - nearD) < 20.0);
 }
 
 } // namespace
@@ -1330,6 +1367,7 @@ int main() {
     testControllerRejectsIdleActionWhileBusy();
     testIdleActionRejectedWhileWalking();
     testCursorGapPushesCatAway();
+    testCursorDistanceSettingPushesCatAway();
     testPrefsRoundTripKeepsMoodPreset();
     if (g_failures) {
         std::cerr << g_failures << " assertion(s) failed\n";

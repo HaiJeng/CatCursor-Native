@@ -1215,6 +1215,40 @@ void testMoodStatsDayRollsOverImmediately() {
     CHECK(name, s.day == 20261230);
 }
 
+void testMoodAffectionNotPinnedAtFull() {
+    const char* name = "mood-affection-not-pinned";
+    cat::MoodInputs active;
+    active.cursorSpeedDipPerSec = 500.0;
+    active.idleSeconds = 0.0;
+    active.catDistDip = 40.0;
+    cat::MoodInputs still = active;
+    still.cursorSpeedDipPerSec = 0.0;
+    still.idleSeconds = 2.0;
+
+    // 一直在玩 → 涨到满
+    cat::MoodEngine play;
+    for (int i = 0; i < 90; ++i) play.tick(active, 1.0);
+    CHECK(name, play.state().affection > 0.95);
+
+    // 间歇使用（动 1 秒、停 9 秒）→ 必须掉下来，不能像以前被钉在 100%
+    cat::MoodEngine mix;
+    for (int i = 0; i < 120; ++i) {
+        mix.tick(active, 1.0);
+        for (int k = 0; k < 9; ++k) mix.tick(still, 1.0);
+    }
+    CHECK(name, mix.state().affection < 0.6);
+
+    // 人走开（久不动 + 远离）→ 掉到底
+    cat::MoodEngine awayE;
+    cat::MoodEngine::forceStateForTest(awayE, 0.5, 0.5, 0.5, 1.0);
+    cat::MoodInputs gone = still;
+    gone.idleSeconds = 600.0;
+    gone.catDistDip = 1e9;
+    gone.idleEwmaSeconds = 30.0;
+    for (int i = 0; i < 200; ++i) awayE.tick(gone, 1.0);
+    CHECK(name, awayE.state().affection < 0.05);
+}
+
 void testMoodSleepKeepsSomeEnergy() {
     const char* name = "mood-sleep-keeps-energy";
     cat::MoodEngine e;
@@ -1409,6 +1443,7 @@ int main() {
     testMoodStatsCountsRealActiveSeconds();
     testMoodStatsDayRollsOverImmediately();
     testMoodSleepKeepsSomeEnergy();
+    testMoodAffectionNotPinnedAtFull();
     testMoodStatsNewDayResetsToday();
     testMoodStatsEwmaBounds();
     testMoodDurationFormatting();

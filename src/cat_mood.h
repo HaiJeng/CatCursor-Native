@@ -70,9 +70,10 @@ public:
         // A stretch well past the user's typical idle length means "away": disengage faster.
         const double away = (in.idleEwmaSeconds > 0.0 && in.idleSeconds > in.idleEwmaSeconds * 3.0) ? 2.0 : 1.0;
         st_.curiosity = moodClamp01(st_.curiosity + (speed > 200.0 ? 0.010 : -0.006 * away) * dt);
-        // 猫会跟着指针走，所以光看距离不够：人必须还在附近活动才算「黏人」。
-        const bool userNear = in.catDistDip < 220.0 && in.idleSeconds < 3.0;
-        st_.affection = moodClamp01(st_.affection + (userNear ? 0.020 : -0.004 * away) * dt);
+        // 黏人：指针在猫身边且在动，才算「你在陪它玩」。涨跌同速——以前涨 0.020、跌 0.004（5:1），
+        // 只要还在用鼠标就永远涨得过跌，于是被钉死在 100%，怎么等都不掉。
+        const bool playing = in.catDistDip < 220.0 && speed > 60.0;
+        st_.affection = moodClamp01(st_.affection + (playing ? 0.008 : -0.008 * away) * dt);
     }
 
     double minActionGapSeconds() const {

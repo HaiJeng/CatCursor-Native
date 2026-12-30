@@ -592,6 +592,9 @@ private:
     LRESULT handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const bool isSub = (hwnd == subSurf_.hwnd);
         switch (msg) {
+            case WM_TIMER:
+                if (isSub && wp == 1 && openSubIdx_ == 8) renderSubAndPresent();
+                return 0;
             case WM_ERASEBKGND:
                 return 1;
             case WM_MOUSEACTIVATE:
@@ -1096,6 +1099,7 @@ private:
 
     void closeSubmenu() {
         subDraggingSlider_ = false;
+        if (subSurf_.hwnd) KillTimer(subSurf_.hwnd, 1);
         destroySurface(subSurf_);
         subItems_.clear();
         subDividers_.clear();
@@ -1208,6 +1212,7 @@ private:
         }
 
         renderSubAndPresent();
+        if (subIdx == 8) SetTimer(subSurf_.hwnd, 1, 1000, nullptr); // 状态面板每秒刷新，打开的是一条活数据
         if (showVisible_) {
             ShowWindow(subSurf_.hwnd, SW_SHOWNOACTIVATE);
             if (useNativeAcrylic_) {

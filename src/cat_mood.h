@@ -60,14 +60,16 @@ public:
         else if (in.hourActivity < 0.1) de -= 0.002;
         st_.energy = moodClamp01(st_.energy + de * dt);
 
-        double ds = (in.idleSeconds > 5.0 ? 0.006 : -0.020) + 0.010 * night;
+        double ds = (in.idleSeconds > 5.0 ? 0.0025 : -0.020) + 0.010 * night;
         if (in.yarnGrabbed) ds -= 0.050;
         st_.sleepiness = moodClamp01(st_.sleepiness + ds * dt);
 
         // A stretch well past the user's typical idle length means "away": disengage faster.
         const double away = (in.idleEwmaSeconds > 0.0 && in.idleSeconds > in.idleEwmaSeconds * 3.0) ? 2.0 : 1.0;
         st_.curiosity = moodClamp01(st_.curiosity + (speed > 200.0 ? 0.010 : -0.006 * away) * dt);
-        st_.affection = moodClamp01(st_.affection + (in.catDistDip < 220.0 ? 0.020 : -0.004 * away) * dt);
+        // 猫会跟着指针走，所以光看距离不够：人必须还在附近活动才算「黏人」。
+        const bool userNear = in.catDistDip < 220.0 && in.idleSeconds < 3.0;
+        st_.affection = moodClamp01(st_.affection + (userNear ? 0.020 : -0.004 * away) * dt);
     }
 
     double minActionGapSeconds() const {

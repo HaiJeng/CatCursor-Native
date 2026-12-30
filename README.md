@@ -127,6 +127,10 @@ powershell -ExecutionPolicy Bypass -File .\tests\run_cursor_safety_test.ps1
 .\CatCursor.exe --bench 8 0 --profile       # 额外输出各绘制阶段耗时；有采样开销
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -ProfileAllocations
 # 仅分析构建：替换全局 new，统计阶段堆分配次数；普通构建和 CI 不含该开销
+
+# 开发日志（默认不建文件）：启动时加 --log，写 exe 同目录 catcursor.log
+# 每 10 秒一条 sample（状态/速度/闲置/离指针距离/最后输入距今/滚轮计数）+ 点击、性格动作、每分钟统计与存档结果
+.\CatCursor.exe --log
 ```
 
 ### macOS（需要 Xcode Command Line Tools）

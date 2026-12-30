@@ -18,6 +18,7 @@ preferences.txt
 test.log
 bench.log
 *.log
+*.log.old
 
 # Editor / IDE / OS
 .vs/

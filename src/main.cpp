@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -861,6 +862,12 @@ struct App {
     double moodPrevCursorY = 0.0;
     double moodPrevCursorMs = -1.0;
     double moodLastMs = -1.0;
+    // 开发日志（--log 才有）。只记事件，不记每帧，正常使用不建文件。
+    HANDLE devLog = INVALID_HANDLE_VALUE;
+    int lastLogClip = -1;
+    bool lastLogOk = false;
+    double devLogNextMs = 0.0;
+    int devLogWheel = 0;
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
@@ -958,6 +965,47 @@ struct App {
 
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
     std::wstring moodStatsPath() const { return getExeDir() + L"\\mood_stats.txt"; }
+
+    // 开发日志：只有带 --log 启动才写，正常使用不建文件、不产生任何 IO。
+    void openDevLog() {
+        const std::wstring path = getExeDir() + L"\\catcursor.log";
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) &&
+            (static_cast<unsigned long long>(fad.nFileSizeHigh) << 32 | fad.nFileSizeLow) >
+                8ull * 1024 * 1024) {
+            MoveFileExW(path.c_str(), (path + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        devLog = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
+    void closeDevLog() {
+        if (devLog == INVALID_HANDLE_VALUE) return;
+        CloseHandle(devLog);
+        devLog = INVALID_HANDLE_VALUE;
+    }
+
+    void logf(const char* fmt, ...) {
+        if (devLog == INVALID_HANDLE_VALUE) return;
+        SYSTEMTIME lt{};
+        GetLocalTime(&lt);
+        char buf[512];
+        int n = snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%03d ", lt.wHour, lt.wMinute,
+                         lt.wSecond, lt.wMilliseconds);
+        if (n < 0 || n >= static_cast<int>(sizeof(buf)) - 1) return;
+        va_list ap;
+        va_start(ap, fmt);
+        const int m = vsnprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), fmt, ap);
+        va_end(ap);
+        if (m < 0) return;
+        n += m;
+        if (n > static_cast<int>(sizeof(buf)) - 2) n = static_cast<int>(sizeof(buf)) - 2;
+        buf[n++] = '\n';
+        DWORD written = 0;
+        // 每行都落盘：卡死或崩溃时也要留下最后几行。
+        WriteFile(devLog, buf, static_cast<DWORD>(n), &written, nullptr);
+        FlushFileBuffers(devLog);
+    }
 
     void loadMoodStats() {
         std::ifstream in(moodStatsPath());
@@ -2116,6 +2164,15 @@ struct App {
             updateMonitorFor(ev.pt);
             double dipX = (ev.pt.x - monRect.left) / dpiScale;
             double dipY = (ev.pt.y - monRect.top) / dpiScale;
+            if (ev.msg == WM_MOUSEWHEEL || ev.msg == WM_MOUSEHWHEEL) {
+                ++devLogWheel; // 滚轮只计数，快速滚动不刷日志
+            } else if (ev.msg == WM_LBUTTONDOWN || ev.msg == WM_RBUTTONDOWN ||
+                       ev.msg == WM_MBUTTONDOWN) {
+                logf("mouse %s pos=(%ld,%ld) dip=(%.0f,%.0f) dpi=%.2f",
+                     ev.msg == WM_LBUTTONDOWN ? "left"
+                         : (ev.msg == WM_RBUTTONDOWN ? "right" : "middle"),
+                     ev.pt.x, ev.pt.y, dipX, dipY, dpiScale);
+            }
             ensureController(dipX, dipY, now);
             lastMoveMs = now;
             lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
@@ -2331,6 +2388,9 @@ struct App {
             const double meanActivity =
                 moodMinuteSamples > 0 ? moodMinuteSpeedSum / moodMinuteSamples : 0.0;
             moodStats.addMinute(lt.wHour, meanActivity, moodMinuteActiveSec, today);
+            logf("stats minute hour=%d act=%.2f activeSec=%.0f activeToday=%.0f idleEwma=%.1f",
+                 lt.wHour, meanActivity, moodMinuteActiveSec, moodStats.activeSecondsToday,
+                 moodStats.idleEwmaSeconds);
             moodMinuteSpeedSum = 0.0;
             moodMinuteActiveSec = 0.0;
             moodMinuteSamples = 0;
@@ -2341,7 +2401,8 @@ struct App {
         }
         if (moodStatsSaveAccum >= 300.0) {
             moodStatsSaveAccum = 0.0;
-            saveMoodStats();
+            logf("stats save ok=%d activeToday=%.0f", saveMoodStats() ? 1 : 0,
+                 moodStats.activeSecondsToday);
         }
 
         if (moodTickAccum < 1.0) return;
@@ -2368,7 +2429,36 @@ struct App {
         // 走路/奔跑时被换成舔爪这类原地动作，就会变成「只平移不动腿」。
         if (!funAnimations || dragging || yarnHeld || !ctrl || in.idleSeconds < 2.0) return;
         const cat::ClipId next = mood.decide(now / 1000.0, moodRng);
-        if (next != cat::ClipId::Count) ctrl->requestIdleAction(next, moodBlendFor(next));
+        if (next != cat::ClipId::Count) {
+            const bool ok = ctrl->requestIdleAction(next, moodBlendFor(next));
+            // 只在「选的动作」或「是否被接受」变化时记一行，整夜睡觉不会刷日志。
+            if (static_cast<int>(next) != lastLogClip || ok != lastLogOk) {
+                lastLogClip = static_cast<int>(next);
+                lastLogOk = ok;
+                logf("mood clip=%s ok=%d e=%.2f s=%.2f c=%.2f a=%.2f idle=%.0f speed=%.0f hour=%d act=%.2f",
+                     cat::CatClips::instance().meta(next).name, ok ? 1 : 0,
+                     mood.state().energy, mood.state().sleepiness, mood.state().curiosity,
+                     mood.state().affection, in.idleSeconds, cursorSpeedEwma, in.localHour,
+                     in.hourActivity);
+            }
+        }
+    }
+
+    // 每 10 秒一行快照：够把「人在干什么」和「猫在干什么」对上，又不会写爆盘。
+    void logSample(double now, const cat::CatController::FrameOut& p) {
+        if (devLog == INVALID_HANDLE_VALUE || now < devLogNextMs) return;
+        devLogNextMs = now + 10000.0;
+        // 只取「最后一次输入距今多久」，不碰键值：要的是活动量，不是键内容。
+        LASTINPUTINFO li{};
+        li.cbSize = sizeof(li);
+        const double inputAge = GetLastInputInfo(&li)
+            ? static_cast<double>(GetTickCount() - li.dwTime) / 1000.0 : -1.0;
+        logf("sample state=%s tier=%d pos=(%.0f,%.0f)dip speed=%.0f idle=%.1f away=%.0f "
+             "input=%.1fs wheel=%d",
+             p.state, ctrl ? ctrl->motionTier() : -1, p.hotX, p.hotY, cursorSpeedEwma,
+             (now - lastMoveMs) / 1000.0, p.away / std::max(dpiScale, 0.1), inputAge,
+             devLogWheel);
+        devLogWheel = 0;
     }
 
     void renderFrame(double now) {
@@ -2416,6 +2506,7 @@ struct App {
         const auto& p = ctrl->update(dt, now);
         controllerPerf.finish();
         updateMood(now, p.away / dpiScale);
+        logSample(now, p);
 
         // 7) Zero-API taskbar edge perch check: if cursor rests near the bottom taskbar edge, dangle tail!
         if (!selfTest && funAnimations && (monRect.bottom - workRect.bottom) >= 16) {
@@ -4512,6 +4603,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     auto freeArgs = [&]() { if (argv) LocalFree(argv); };
 
+    // 开发日志开关：CatCursor.exe --log  →  exe 同目录 catcursor.log。正常启动不会创建文件。
+    bool devLogEnabled = false;
+    for (int i = 1; i < argc; ++i) {
+        if (wcscmp(argv[i], L"--log") == 0) devLogEnabled = true;
+    }
+
     if (argc >= 2 && wcscmp(argv[1], L"--restore") == 0) {
         freeArgs();
         return cat::LaserCursor::restore() ? 0 : 1;
@@ -4564,6 +4661,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.loadPrefs();
     app.moodRng = static_cast<uint32_t>(GetTickCount64()) | 1u; // 每次启动换一条随机序列
     if (!app.selfTest) app.loadMoodStats();
+    if (devLogEnabled) {
+        app.openDevLog();
+        app.logf("start v%s dpi=%.2f prefs[coat=%s size=%d fps=%d cursor=%d mood=%d dist=%d] "
+                 "stats[day=%d active=%.0f idle=%.1f]",
+                 cat::kAppVersion, app.dpiScale, app.coatNameStr(), app.sizeVal, app.fpsCap,
+                 static_cast<int>(app.cursorStyle), app.moodPreset, app.cursorDistDip,
+                 app.moodStats.day, app.moodStats.activeSecondsToday, app.moodStats.idleEwmaSeconds);
+    }
     app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
     DWORD selfPid = GetCurrentProcessId();
@@ -4698,6 +4803,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // Clean teardown & restore cursor
     app.closing = true;
     if (!app.selfTest) app.saveMoodStats();
+    app.logf("exit activeToday=%.0f idleEwma=%.1f day=%d", app.moodStats.activeSecondsToday,
+             app.moodStats.idleEwmaSeconds, app.moodStats.day);
     app.trayMenu.close();
     if (app.clipListening) { RemoveClipboardFormatListener(app.msgHwnd); app.clipListening = false; }
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
@@ -4713,5 +4820,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (app.activeEvent) { CloseHandle(app.activeEvent); }
     CloseHandle(mutex);
     g_app = nullptr;
+    app.closeDevLog();
     return 0;
 }

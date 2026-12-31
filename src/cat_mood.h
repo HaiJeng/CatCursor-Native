@@ -28,6 +28,7 @@ struct MoodInputs {
     double idleEwmaSeconds = 0.0; // typical idle length learned from the user
     int localHour = 12;           // 0..23
     bool yarnGrabbed = false;
+    bool catAsleep = false;       // 猫已经睡着：只有这时困倦才回落
 };
 
 struct MoodState {
@@ -77,6 +78,9 @@ public:
     // 重启后接着上次的情绪，而不是每次启动都从 0.6/0.2/0.5/0.5 重来。
     void restoreState(const MoodState& s) { st_ = s; }
 
+    // 猫自己动也在累：每个被接受的待机动作都记一点困倦，光榨鼠标静止时间不够。
+    void onOwnAction() { st_.sleepiness = moodClamp01(st_.sleepiness + kActionSleepiness); }
+
     void tick(const MoodInputs& in, double dt) {
         if (dt <= 0.0) return;
         const double night = (in.localHour >= 23 || in.localHour <= 6) ? 1.0 : 0.0;
@@ -84,23 +88,33 @@ public:
         // 作息加权：这个小时你通常在忙 → 猫闲下来也更有精神、更不容易困；通常不在 → 反之。
         // 以前只给精力 ±0.001/s，等于装饰。以 0.15（典型办公活跃度）为中性，限制在 0.8–1.25。
         const double habitGain = std::clamp(1.0 + (0.15 - in.hourActivity) * 0.8, 0.8, 1.25);
-        // 真走开：键盘鼠标都停了，且远超你平时的停顿（至少 90 秒）。
-        // 只看鼠标不行——打字时鼠标也不动；只看 3×平均停顿也不行——平均只有 1–3 秒。
-        away_ = in.inputIdleSeconds > std::max(in.idleEwmaSeconds * 3.0, 90.0);
+        // 真走开：键盘鼠标都停了，且远超你平时的停顿。60 秒只是「你在看网页／思考」，
+        // 拿它当离开会让猫一发呆就趴下睡，所以门槛提到 3 分钟。
+        away_ = in.inputIdleSeconds > std::max(in.idleEwmaSeconds * 3.0, 180.0);
         const double awayMul = away_ ? 2.0 : 1.0;
 
         // 精力：只要在用电脑就该有劲。涨速按 (1-e²) 收敛：用一整天停在 0.65–0.85，
         // 而不是钉死在 1.0（钉住时动作间隔缩到 6 秒，看着一直在抖）。
-        double de = (speed > 30.0 ? 0.015 * (1.0 - st_.energy * st_.energy)
-                                  : -0.003 * habitGain) - 0.006 * night;
+        // 睡着回精力：否则睡一觉起来还是没劲，永远只能靠鼠标速度续命。
+        double de = in.catAsleep
+                        ? 0.020 * (1.0 - st_.energy * st_.energy)
+                        : (speed > 30.0 ? 0.015 * (1.0 - st_.energy * st_.energy)
+                                        : -0.003 * habitGain) - 0.006 * night;
         st_.energy = moodClamp01(st_.energy + de * dt);
         // 停手 30 秒（键盘也算在用）就别再抽体力：回来时不该从 0 体力开始发呆。
         if (in.inputIdleSeconds > 30.0) st_.energy = std::max(st_.energy, 0.30);
 
-        double ds = (in.idleSeconds > 5.0 ? 0.0025 * habitGain : -0.020) + 0.010 * night;
-        if (in.yarnGrabbed) ds -= 0.050;
-        // 人真走了就快点找个地方趴下（约 40 秒到睡觉闸门），别在空桌前自己玩几分钟。
-        if (away_) ds = std::max(ds, 0.020);
+        // 困倦 = 清醒时长：醒着就匀速累积，跟你动没动鼠标无关（停 5 秒不等于变困）。
+        // 睡够一分钟左右才回满，睡眠才像一件事，而不是每两分钟打一次卡。
+        double ds;
+        if (in.catAsleep) {
+            ds = -0.015;
+        } else {
+            ds = 0.001 * habitGain + 0.010 * night;
+            if (in.yarnGrabbed) ds -= 0.050;
+            // 人真走了就快点找个地方趴下（约 20 秒到睡觉闸门），别在空桌前自己玩几分钟。
+            if (away_) ds = std::max(ds, 0.040);
+        }
         st_.sleepiness = moodClamp01(st_.sleepiness + ds * dt);
 
         // 好奇：跟着「你在用电脑」走，同样按 (1-c²) 收敛。
@@ -115,6 +129,21 @@ public:
 
     double minActionGapSeconds() const {
         return 6.0 / std::max(st_.energy, 0.2) * presetGapScale(preset_);
+    }
+
+    // 到点不一定动：真实感很大一部分来自「想动才动」，不是排队表演。
+    double nextActionGap(uint32_t& rng) const {
+        return minActionGapSeconds() * (1.0 + 1.6 * next01(rng));
+    }
+
+    // 只有真被控制器接受的动作才烧冷却，否则被拒的那次白等十秒。
+    void commitAction(ClipId id, double nowSeconds) {
+        if (id == ClipId::Count) return;
+        lastUsed_[static_cast<size_t>(id)] = nowSeconds;
+    }
+
+    bool inCooldown(ClipId id, double nowSeconds) const {
+        return nowSeconds - lastUsed_[static_cast<size_t>(id)] < cooldownFor(id);
     }
 
     static double sleepThreshold(MoodPreset p) {
@@ -139,7 +168,7 @@ public:
             case ClipId::Meow:         w = 6.0 * s.affection * s.affection; break;
             case ClipId::Purr360:      w = s.energy > 0.50 ? act * 5.0 * s.affection * s.energy : 0.0; break;
             case ClipId::LieDown:
-                w = (s.sleepiness > sleepThreshold(p) - 0.25 && s.energy < 0.70)
+                w = (s.sleepiness > sleepThreshold(p) - 0.25)
                         ? 4.0 * s.sleepiness * s.sleepiness * s.sleepiness
                         : 0.0;
                 break;
@@ -150,13 +179,13 @@ public:
 
     // Returns ClipId::Count when nothing should change this second.
     ClipId decide(double nowSeconds, uint32_t& rng) {
-        // Too tired to keep playing: lie down regardless of RNG and the global gap.
-        // 人不在时只看困倦：否则离开后还要等体力见底，会自己玩好几分钟。
-        if (st_.sleepiness > sleepThreshold(preset_) && (st_.energy < 0.35 || away_)) {
+        // Sleepy enough to call it a day. 何时真的趴下由 requestIdleAction 把关
+        // （鼠标必须停下、猫在 Idle/Sit），所以这里只看困倦，不再要求精力见底。
+        if (st_.sleepiness > sleepThreshold(preset_)) {
             lastActionAt_ = nowSeconds;
             return ClipId::LieDown;
         }
-        if (nowSeconds - lastActionAt_ < minActionGapSeconds()) return ClipId::Count;
+        if (nowSeconds - lastActionAt_ < nextActionGap(rng)) return ClipId::Count;
 
         double weights[kClipCount] = {};
         double sum = 0.0;
@@ -175,7 +204,6 @@ public:
             if (weights[i] <= 0.0) continue;
             r -= weights[i];
             if (r <= 0.0) {
-                lastUsed_[i] = nowSeconds;
                 lastActionAt_ = nowSeconds;
                 return static_cast<ClipId>(i);
             }
@@ -199,6 +227,8 @@ public:
     }
 
 private:
+    static constexpr double kActionSleepiness = 0.01; // 一次待机动作的困倦增量
+
     static double presetEnergy(MoodPreset p) {
         switch (p) {
             case MoodPreset::Lazy:   return 0.35;

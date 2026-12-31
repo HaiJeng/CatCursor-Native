@@ -62,6 +62,7 @@ public:
         double hotX = 0, hotY = 0;
         GripOut grip;
         double away = 0;
+        bool asleep = false;
         double clipNoteAlpha = 0.0;
         double clipNoteToss = 0.0;
         std::array<FootprintOut, 4> footprints{};
@@ -525,7 +526,8 @@ public:
             pA_.t += dt / dur;
             XA_ = 0.0; Sq_ = {RA_.x, RA_.y};
             pA_.farTime = (std::hypot(wq(RA_.x) - pA_.hx, Bq(RA_.y) - pA_.hz) > std::max(80.0, pA_.len * 1.2)) ? (pA_.farTime + dt) : 0.0;
-            bool CA = pA_.farTime > 0.14;
+            // 自己转圈不看玩家在不在：待机触发时光标本来就在别处。
+            bool CA = pA_.farTime > 0.14 && !pA_.selfPlay;
             if (pA_.t >= 1.0 || CA) {
                 switchState(ClipId::Idle, CA ? 0.14 : 0.1);
                 nA_ = ClipId::Idle; WA_ = 0.0;
@@ -620,7 +622,7 @@ public:
             }
         } else if (isRestClip(pA_.name)) {
             pA_.t += dt / meta.duration;
-            if (D || (mq_ && !j_.active)) {
+            if (D || (mq_ && !j_.active && pA_.name != ClipId::Sleep)) {
                 wakeUp(U > 26.0 || S > 260.0 || mq_);
             } else if (pA_.name == ClipId::LieDown && pA_.t >= 1.0) {
                 switchState(ClipId::Sleep, 0.05);
@@ -1240,7 +1242,7 @@ public:
         else if (mA_.active && mA_.on) stName = "stretch";
         else if (tq_.active) stName = "meow";
         else if (KA == ClipId::Purr360 || KA == ClipId::Roll) stName = clips.meta(KA).name;
-        else if (uA) stName = "loading";
+        else if (uA && !isRestClip(KA)) stName = "loading";
         else if (KA == ClipId::Idle) stName = Z_.active ? "walk" : clips.meta(nA_).name;
         else stName = clips.meta(KA).name;
 
@@ -1251,6 +1253,7 @@ public:
         lastOut_.hotX = RA_.x;
         lastOut_.hotY = RA_.y;
         lastOut_.state = stName;
+        lastOut_.asleep = (KA == ClipId::Sleep);
         if (mA_.active && mA_.g > 0.02) {
             lastOut_.grip = {true, toScrX(mA_.x), toScrY(mA_.z), mA_.g, mA_.on};
         } else {
@@ -1271,9 +1274,21 @@ public:
     bool requestIdleAction(ClipId next, double blendDur) {
         if (next == ClipId::Count) return false;
         if (pA_.name != ClipId::Idle && pA_.name != ClipId::Sit) return false;
+        // Meow 只管音效，没有推进 pA_.t 的分支：切进这个 clip 会让猫永久定住。
+        if (next == ClipId::Meow) { meow(1.0); return true; }
         if (Z_.active) return false; // 正在走路/奔跑：换动作会让身体平移、腿却不动
         if (RA_.hasT && lV_ - RA_.t < 2000.0) return false; // 指针刚动过，等它真正停下来
         switchState(next, blendDur);
+        // 呼噜的旋转中心/感知半径平时由 pendingTrick_ 初始化；漏了这一步它会落回 (0,0)，
+        // 0.14 秒后判定「玩家走远」把自己掐掉。
+        if (next == ClipId::Purr360) {
+            pA_.hasH = true;
+            pA_.hx = C_.x;
+            pA_.hz = C_.z;
+            pA_.len = wq(40.0);
+            pA_.farTime = 0.0;
+            pA_.selfPlay = true;
+        }
         nA_ = ClipId::Idle;
         WA_ = 0.0;
         XA_ = 0.0;
@@ -2151,7 +2166,7 @@ private:
     double rq_ = 0.0, WA_ = 0.0, vA_ = 0.0, jq_ = 0.0, YA_ = 0.0, vq_ = 0.0, hq_ = 0.0, oq_ = 0.0, XA_ = 0.0, FA_ = 0.0;
     ClipId nA_ = ClipId::Idle;
     struct { double x = 0, y = 0; } Sq_{0, 0};
-    struct { ClipId name = ClipId::Idle; double t = 0, hx = 0, hz = 0, len = 40, farTime = 0, v = 0, sum = 0, spinDir = 1.0; bool hasH = false, full = false; } pA_;
+    struct { ClipId name = ClipId::Idle; double t = 0, hx = 0, hz = 0, len = 40, farTime = 0, v = 0, sum = 0, spinDir = 1.0; bool hasH = false, full = false, selfPlay = false; } pA_;
     bool mq_ = false;
     double qV_ = 0.0, uq_ = 0.0, yV_ = 0.0;
 

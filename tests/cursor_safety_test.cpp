@@ -1102,14 +1102,19 @@ void testMoodPresetInitialEnergy() {
     CHECK(name, lively.state().energy == 0.80);
 }
 
-void testMoodNeverSleepsWhenAlert() {
-    const char* name = "mood-no-sleep-when-alert";
+void testMoodNapNeedsSleepinessNotTiredness() {
+    const char* name = "mood-nap-needs-sleepiness";
+    // 精神好但还不困 → 不趴下
     cat::MoodEngine m;
-    cat::MoodEngine::forceStateForTest(m, 0.90, 1.0, 0.5, 0.5);
+    cat::MoodEngine::forceStateForTest(m, 0.90, 0.50, 0.5, 0.5);
     uint32_t rng = 12345;
     for (int i = 0; i < 200; ++i) {
         CHECK(name, m.decide(1000.0 + i * 30.0, rng) != cat::ClipId::LieDown);
     }
+    // 精力还很足但确实困了 → 该趴就趴（精力不再当睡觉闸门）
+    cat::MoodEngine alert;
+    cat::MoodEngine::forceStateForTest(alert, 0.90, 0.95, 0.5, 0.5);
+    CHECK(name, alert.decide(500.0, rng) == cat::ClipId::LieDown);
 }
 
 void testMoodSleepsWhenTiredAndDrained() {
@@ -1368,7 +1373,7 @@ void testMoodSleepKeepsSomeEnergy() {
     for (int i = 0; i < 300; ++i) e.tick(in, 1.0);
     // 挂一夜也不会把体力耗成 0（否则醒来头半分钟抽不到动作）
     CHECK(name, e.state().energy >= 0.29 && e.state().energy <= 0.31);
-    // 人不在时仍然强制趴下睡：闸门靠 energy < 0.35
+    // 人不在时仍然强制趴下睡：闸门只看困倦，这里困倦本来就满了
     uint32_t rng = 0x12345678u;
     CHECK(name, e.decide(1000.0, rng) == cat::ClipId::LieDown);
 }
@@ -1399,33 +1404,30 @@ void testMoodDeskWorkSettlesBelowMax() {
 
 void testMoodAwayNeedsRealInputPause() {
     const char* name = "mood-away-needs-input-pause";
-    // 打字 5 分钟：鼠标没动（idle 300 秒），但键盘一直在，不算走开。
+    // 打字 5 分钟：鼠标没动（idle 300 秒），但键盘一直在，不算走开 → 困得慢。
     cat::MoodEngine typingE;
-    cat::MoodEngine::forceStateForTest(typingE, 0.80, 0.90, 0.5, 0.5);
+    cat::MoodEngine::forceStateForTest(typingE, 0.80, 0.50, 0.5, 0.5);
     cat::MoodInputs typing;
     typing.idleSeconds = 300.0;
     typing.inputIdleSeconds = 0.5;
-    typing.idleEwmaSeconds = 3.0; // 平均停顿只有几秒，3× 远小于 90 秒
-    uint32_t rng = 5;
-    typingE.tick(typing, 1.0);
-    CHECK(name, typingE.decide(1000.0, rng) != cat::ClipId::LieDown);
-
-    // 同样困，但键盘鼠标都停了 2 分钟 → 直接趴下。
+    typing.idleEwmaSeconds = 3.0; // 平均停顿只有几秒，3× 远小于 180 秒
+    for (int i = 0; i < 10; ++i) typingE.tick(typing, 1.0);
+    // 同样困，但键盘鼠标都停了 5 分钟 → 直接趴下。
     cat::MoodEngine goneE;
-    cat::MoodEngine::forceStateForTest(goneE, 0.80, 0.90, 0.5, 0.5);
+    cat::MoodEngine::forceStateForTest(goneE, 0.80, 0.50, 0.5, 0.5);
     cat::MoodInputs gone = typing;
-    gone.inputIdleSeconds = 120.0;
-    goneE.tick(gone, 1.0);
-    CHECK(name, goneE.decide(1000.0, rng) == cat::ClipId::LieDown);
+    gone.inputIdleSeconds = 300.0;
+    for (int i = 0; i < 10; ++i) goneE.tick(gone, 1.0);
+    CHECK(name, goneE.state().sleepiness > typingE.state().sleepiness + 0.25);
 }
 
 void testMoodAwayWindsDownWithinAMinute() {
     const char* name = "mood-away-winds-down";
-    // 离开后约 40 秒困到闸门，而不是按 0.0025/s 玩 5 分钟。
+    // 判定离开（键鼠停 3 分钟以上）后二十来秒就困到闸门，而不是按时间慢慢玩几分钟。
     cat::MoodEngine e;
     cat::MoodInputs gone;
     gone.idleSeconds = 300.0;
-    gone.inputIdleSeconds = 120.0;
+    gone.inputIdleSeconds = 300.0;
     gone.idleEwmaSeconds = 3.0;
     gone.localHour = 15;
     for (int i = 0; i < 45; ++i) e.tick(gone, 1.0);
@@ -1505,6 +1507,94 @@ void testControllerRejectsIdleActionWhileBusy() {
     CHECK(name, ctrl.requestIdleAction(cat::ClipId::GroomPaw, 0.22));
     // 一次性动作播放中不得被打断
     CHECK(name, !ctrl.requestIdleAction(cat::ClipId::HeadShake, 0.22));
+}
+
+void testControllerMeowRequestDoesNotFreeze() {
+    const char* name = "idle-meow-does-not-freeze";
+    // Meow 没有推进 pA_.t 的分支，被当 clip 切进去会让猫永久定住，
+    // 之后每个待机动作（包括趴下睡觉）都被拒。
+    cat::CatController c;
+    CHECK(name, c.requestIdleAction(cat::ClipId::Meow, 0.22));
+    double t = 0.0;
+    bool accepted = false;
+    for (int i = 0; i < 200 && !accepted; ++i) {
+        t += 16.0;
+        accepted = c.requestIdleAction(cat::ClipId::Sit, 0.22);
+        c.update(0.016, t);
+    }
+    CHECK(name, accepted); // 卡在 Meow 时会一直 false
+}
+
+void testMoodOwnActionsAddSleepiness() {
+    const char* name = "mood-own-actions-add-sleepiness";
+    cat::MoodInputs active;
+    active.cursorSpeedDipPerSec = 200.0; // 鼠标在动：只靠时间累积，涨得很慢
+    active.localHour = 14;
+    cat::MoodEngine busyCat, idleCat;
+    for (int i = 0; i < 60; ++i) {
+        busyCat.tick(active, 1.0);
+        busyCat.onOwnAction();
+        idleCat.tick(active, 1.0);
+    }
+    CHECK(name, busyCat.state().sleepiness > 0.5);  // 60 个动作 ×0.01 → 早就困透了
+    CHECK(name, idleCat.state().sleepiness < 0.3);  // 只有自然累积（起始 0.2），涨得慢得多
+}
+
+void testControllerIdlePurrPlaysFull() {
+    const char* name = "idle-purr360-plays-full";
+    // 待机触发的呼噜没有 pendingTrick_ 帮忙初始化旋转中心，会落回 (0,0)，
+    // 0.14 秒后判定「玩家走远」把自己掐掉。
+    cat::CatController c(600.0, 500.0, 1.0);
+    double t = 0.0;
+    // 时间戳给得很早：指针已经停了 5 秒（猫还停在 Idle，不会自己走开或坐下）
+    c.pointerMove(600.0, 500.0, -5000.0);
+    for (int i = 0; i < 10; ++i) { t += 16.0; c.update(0.016, t); }
+    CHECK(name, c.requestIdleAction(cat::ClipId::Purr360, 0.22));
+    // 待机的常态：玩家把光标挪到别处继续干活
+    c.pointerMove(1200.0, 300.0, t);
+    for (int i = 0; i < 20; ++i) { t += 16.0; c.update(0.016, t); }
+    CHECK(name, std::strcmp(c.update(0.016, t).state, "purr360") == 0); // 0.32 秒后还在转
+}
+
+void testMoodRejectDoesNotBurnCooldown() {
+    const char* name = "mood-reject-does-not-burn-cooldown";
+    cat::MoodEngine m;
+    cat::MoodEngine::forceStateForTest(m, 0.9, 0.1, 0.8, 0.5);
+    uint32_t rng = 7;
+    const cat::ClipId picked = m.decide(100.0, rng);
+    CHECK(name, picked != cat::ClipId::Count);
+    CHECK(name, !m.inCooldown(picked, 100.0)); // 控制器可能拒掉它 → 不许烧冷却
+    m.commitAction(picked, 100.0);
+    CHECK(name, m.inCooldown(picked, 101.0));
+}
+
+void testMoodSleepRestoresEnergy() {
+    const char* name = "mood-sleep-restores-energy";
+    cat::MoodEngine e;
+    cat::MoodEngine::forceStateForTest(e, 0.10, 0.50, 0.5, 0.5);
+    cat::MoodInputs in;
+    in.idleSeconds = 120.0;
+    in.inputIdleSeconds = 5.0; // 只看睡觉回血，别撞上「停手 30 秒」的 0.30 保底
+    in.catAsleep = true;
+    in.localHour = 14;
+    for (int i = 0; i < 60; ++i) e.tick(in, 1.0);
+    CHECK(name, e.state().energy > 0.7); // 睡一觉起来才有劲，不是永远靠鼠标速度续命
+}
+
+void testMoodIdleGapVaries() {
+    const char* name = "mood-idle-gap-varies";
+    // 到点不一定动：6 秒固定间隔变成 6–15.6 秒随机，猫才有发呆的时候。
+    cat::MoodEngine a, b;
+    cat::MoodEngine::forceStateForTest(a, 1.0, 0.1, 0.5, 0.5);
+    cat::MoodEngine::forceStateForTest(b, 1.0, 0.1, 0.5, 0.5);
+    uint32_t r1 = 1, r2 = 99;
+    int acted1 = 0, acted2 = 0;
+    for (int i = 1; i <= 60; ++i) {
+        if (a.decide(100.0 + i, r1) != cat::ClipId::Count) ++acted1;
+        if (b.decide(100.0 + i, r2) != cat::ClipId::Count) ++acted2;
+    }
+    CHECK(name, acted1 >= 3 && acted1 <= 8); // 固定间隔会正好 10 次
+    CHECK(name, acted2 >= 3 && acted2 <= 8);
 }
 
 void testPrefsRoundTripKeepsMoodPreset() {
@@ -1640,7 +1730,7 @@ int main() {
     testNativeStylePropagatesRestoreFailure();
     testMoodVariablesStayInRange();
     testMoodPresetInitialEnergy();
-    testMoodNeverSleepsWhenAlert();
+    testMoodNapNeedsSleepinessNotTiredness();
     testMoodSleepsWhenTiredAndDrained();
     testMoodCooldownBlocksRepeat();
     testMoodPresetActionGap();
@@ -1664,6 +1754,12 @@ int main() {
     testIdleYarnSweep();
     testControllerYarnGripFollowsBall();
     testControllerRejectsIdleActionWhileBusy();
+    testControllerMeowRequestDoesNotFreeze();
+    testMoodOwnActionsAddSleepiness();
+    testControllerIdlePurrPlaysFull();
+    testMoodRejectDoesNotBurnCooldown();
+    testMoodSleepRestoresEnergy();
+    testMoodIdleGapVaries();
     testIdleActionRejectedWhileWalking();
     testCursorGapPushesCatAway();
     testCursorDistanceSettingPushesCatAway();

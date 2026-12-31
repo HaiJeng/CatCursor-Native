@@ -2408,7 +2408,7 @@ struct App {
         }
     }
 
-    void updateMood(double now, double catDistDip) {
+    void updateMood(double now, double catDistDip, bool catAsleep) {
         if (selfTest) return;
         if (moodLastMs < 0.0) { moodLastMs = now; return; }
         const double dt = std::clamp((now - moodLastMs) / 1000.0, 0.0, 0.25);
@@ -2467,14 +2467,22 @@ struct App {
         in.idleEwmaSeconds = moodStats.idleEwmaSeconds;
         in.localHour = lt.wHour;
         in.yarnGrabbed = yarnHeld;
+        in.catAsleep = catAsleep;
         mood.tick(in, 1.0);
 
+        // 睡着时不再抽动作：这些请求全会被控制器拒掉，白白烧掉冷却和日志。
+        if (catAsleep) return;
         // Drags, yarn play, the fun-animation switch and any recent cursor motion keep full control:
         // 走路/奔跑时被换成舔爪这类原地动作，就会变成「只平移不动腿」。
         if (!funAnimations || dragging || yarnHeld || !ctrl || in.idleSeconds < 2.0) return;
         const cat::ClipId next = mood.decide(now / 1000.0, moodRng);
         if (next != cat::ClipId::Count) {
             const bool ok = ctrl->requestIdleAction(next, moodBlendFor(next));
+            // 猫自己活动也在累：真的做成了才涨困倦、才烧冷却，被拒的不算。
+            if (ok) {
+                mood.commitAction(next, now / 1000.0);
+                mood.onOwnAction();
+            }
             // 鼠标静止时的扑击，顺手把毛线球推起来转一圈（球消失后不影响控制器状态）。
             if (ok && next == cat::ClipId::PounceWiggle) idleYarnPending = true;
             // 只在「换动作」或「刚被接受」时记一行：整夜睡觉时每秒一次的
@@ -2505,7 +2513,7 @@ struct App {
         logf("sample state=%s tier=%d pos=(%.0f,%.0f)dip speed=%.0f idle=%.1f away=%.0f "
              "input=%.1fs wheel=%d dpi=%.2f",
              p.state, ctrl ? ctrl->motionTier() : -1, p.hotX, p.hotY, cursorSpeedEwma,
-             (now - lastMoveMs) / 1000.0, p.away / std::max(dpiScale, 0.1), inputAge,
+             (now - lastMoveMs) / 1000.0, p.away / std::max(p.scale, 0.1), inputAge,
              devLogWheel, dpiScale);
         devLogWheel = 0;
     }
@@ -2560,7 +2568,9 @@ struct App {
 
         const auto& p = ctrl->update(dt, now);
         controllerPerf.finish();
-        updateMood(now, p.away / dpiScale);
+        // p.away 是「世界距离 × 猫的缩放」，除 dpiScale 会把窗口缩放又算一遍：
+        // 150% 屏上 220 DIP 的陪玩半径会变成 423 DIP。
+        updateMood(now, p.away / std::max(p.scale, 0.1), p.asleep);
         logSample(now, p);
 
         // 7) Zero-API taskbar edge perch check: if cursor rests near the bottom taskbar edge, dangle tail!

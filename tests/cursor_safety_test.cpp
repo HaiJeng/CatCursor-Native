@@ -1464,56 +1464,38 @@ void testMoodDurationFormatting() {
     CHECK(name, cat::formatDurationZh(42.0) == L"42 秒");
 }
 
-void testIdleYarnCircle() {
-    const char* name = "idle-yarn-circle";
-    double sx = 0.0, sy = 0.0;
-    // 一整圈回到起点
-    cat::idleYarnPoint(0.0, 100.0, 200.0, 40.0, sx, sy);
-    CHECK(name, std::fabs(sx - 140.0) < 1e-9 && std::fabs(sy - 200.0) < 1e-9);
-    cat::idleYarnPoint(cat::kIdleYarnMs, 100.0, 200.0, 40.0, sx, sy);
-    CHECK(name, std::fabs(sx - 140.0) < 1e-6 && std::fabs(sy - 200.0) < 1e-6);
-    // 最低点：纵向半径按 22° 俯视压扁成 r*SE，不是 r
-    cat::idleYarnPoint(cat::kIdleYarnMs * 0.25, 100.0, 200.0, 40.0, sx, sy);
-    CHECK(name, std::fabs(sx - 100.0) < 1e-6);
-    CHECK(name, std::fabs(sy - (200.0 + 40.0 * cat::YarnBall::SE)) < 1e-6);
-    CHECK(name, sy < 240.0);
-    // 走三分之一圈时球已经离开起点（不是停在原地）
-    cat::idleYarnPoint(cat::kIdleYarnMs / 3.0, 100.0, 200.0, 40.0, sx, sy);
-    CHECK(name, sx < 120.0);
+void testIdleYarnSweep() {
+    const char* name = "idle-yarn-sweep";
+    // 从中间出发，1/8 周期到最右，3/8 到最左，整周期回中间（拨两个来回）
+    CHECK(name, std::fabs(cat::idleYarnSweep(0.0)) < 1e-9);
+    CHECK(name, std::fabs(cat::idleYarnSweep(cat::kIdleYarnMs / 8.0) - 1.0) < 1e-6);
+    CHECK(name, std::fabs(cat::idleYarnSweep(cat::kIdleYarnMs / 4.0)) < 1e-6);
+    CHECK(name, std::fabs(cat::idleYarnSweep(cat::kIdleYarnMs * 0.375) + 1.0) < 1e-6);
+    CHECK(name, std::fabs(cat::idleYarnSweep(cat::kIdleYarnMs)) < 1e-6);
+    bool bounded = true;
+    for (int i = 0; i <= 200; ++i) {
+        const double v = cat::idleYarnSweep(cat::kIdleYarnMs * i / 200.0);
+        if (v < -1.0 || v > 1.0) bounded = false;
+    }
+    CHECK(name, bounded);
 }
 
-void testControllerYarnAimTurnsCat() {
-    const char* name = "idle-yarn-aim-turns";
+void testControllerYarnGripFollowsBall() {
+    const char* name = "idle-yarn-grip-follows-ball";
     cat::CatController c(600.0, 500.0, 1.0);
-    // update() 返回引用，必须自己拷一份
-    cat::CatController::FrameOut out;
     double t = 0.0;
     c.pointerMove(600.0, 500.0, 0.0);
-    auto settle = [&](int frames) {
-        for (int i = 0; i < frames; ++i) { t += 16.0; out = c.update(0.016, t); }
-        return out;
-    };
-    const auto base = settle(120);
-    // 球的轨道是绕着身体中心转的（startIdleYarn 用的就是 p.x/p.y）
-    const double cx = base.x, cy = base.y;
-    // 球放在右边：猫要真的转过去
-    c.setYarnAim(true, cx + 40.0, cy);
-    const auto right = settle(120);
-    const double dRight = std::fabs(std::remainder(right.pose.root.yaw - base.pose.root.yaw, 2 * cat::PI));
-    CHECK(name, dRight > 0.6);
-    // 球换到左边：朝向差接近半圈
-    c.setYarnAim(true, cx - 40.0, cy);
-    const auto left = settle(200);
-    const double dLR = std::fabs(std::remainder(left.pose.root.yaw - right.pose.root.yaw, 2 * cat::PI));
-    CHECK(name, std::fabs(dLR - cat::PI) < 0.6);
-    // 转身时身体不能被「绕到指针后方」的修正带着滑走
-    CHECK(name, std::hypot(left.x - right.x, left.y - right.y) < 8.0);
-    // 关掉覆盖后要交还朝向控制权：指针移到别处，猫得跟过去
-    c.setYarnAim(false, 0.0, 0.0);
-    c.pointerMove(cx + 400.0, cy + 400.0, t);
-    const auto back = settle(240);
-    const double dBack = std::fabs(std::remainder(back.pose.root.yaw - left.pose.root.yaw, 2 * cat::PI));
-    CHECK(name, dBack > 0.6);
+    cat::CatController::FrameOut out;
+    for (int i = 0; i < 90; ++i) { t += 16.0; out = c.update(0.016, t); }
+    c.grab(25.0, 8.0); // 复用拖动的磁性吸附：抓球动画
+    c.setYarnAim(true, 600.0 - 45.0, 500.0 + 20.0);
+    for (int i = 0; i < 90; ++i) { t += 16.0; out = c.update(0.016, t); }
+    const auto leftGrip = out.grip;
+    CHECK(name, leftGrip.valid && leftGrip.g > 0.5);
+    c.setYarnAim(true, 600.0 + 45.0, 500.0 + 20.0);
+    for (int i = 0; i < 90; ++i) { t += 16.0; out = c.update(0.016, t); }
+    // 爪子跟着球走，不是跟着指针
+    CHECK(name, out.grip.valid && out.grip.x > leftGrip.x + 10.0);
 }
 
 void testControllerRejectsIdleActionWhileBusy() {
@@ -1679,8 +1661,8 @@ int main() {
     testMoodStatsNewDayResetsToday();
     testMoodStatsEwmaBounds();
     testMoodDurationFormatting();
-    testIdleYarnCircle();
-    testControllerYarnAimTurnsCat();
+    testIdleYarnSweep();
+    testControllerYarnGripFollowsBall();
     testControllerRejectsIdleActionWhileBusy();
     testIdleActionRejectedWhileWalking();
     testCursorGapPushesCatAway();

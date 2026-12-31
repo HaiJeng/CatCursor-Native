@@ -88,7 +88,7 @@ When the mouse goes quiet the cat runs a local personality engine: four slow var
 - **Presets**: right-click → "Behavior & Follow" → "Personality" → Lazy / Normal / Lively. Applied live and saved to `preferences.txt`.
 - **Status panel**: right-click → "Status" shows four mood bars, a 24-hour activity chart (current hour highlighted), typical idle length and active time today.
 - **Local only**: stats and current mood live in `mood_stats.txt` next to the executable; nothing is uploaded. Deleting that file starts from scratch (hourly habits and mood reset together, back to the defaults 0.6/0.2/0.5/0.5).
-- **Plays with the yarn ball**: while the mouse is still, a pounce action nudges the ball around the cat's feet once — the cat turns in place to keep swatting it — then it rolls away. Never during file drags, and nothing appears when the yarn mode is set to "Push Pose Only".
+- **Plays with the yarn ball**: while the mouse is still, a pounce action switches to the same grab animation used when you drag the ball — the cat holds it in its paw and bats it left and right a couple of times, then lets go and it rolls away. Never during file drags, and nothing appears when the yarn mode is set to "Push Pose Only".
 - Turning off Settings → "Playful Animations" restores the old behavior (sit, lie down, sleep).
 
 ---

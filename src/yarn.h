@@ -270,15 +270,12 @@ private:
     std::vector<std::pair<double, double>> drawPts_;
 };
 
-// 空闲时自己推球：绕猫脚下一圈，约 2.4 秒。22° 俯视角下屏幕上是个椭圆，
-// 所以纵向半径乘 SE。返回球心的屏幕坐标（DIP）。
+// 空闲时自己拨球：在猫身前左右来回拨两下（约 2.4 秒），返回 -1..1 的偏移比例。
+// 只出偏移量，方向（垂直于猫的朝向）由调用方决定，免得球顺着身体前后滑。
 inline constexpr double kIdleYarnMs = 2400.0;
 
-inline void idleYarnPoint(double elapsedMs, double cx, double cy, double radius,
-                          double& sx, double& sy) {
-    const double a = elapsedMs / kIdleYarnMs * TAU;
-    sx = cx + radius * std::cos(a);
-    sy = cy + radius * std::sin(a) * YarnBall::SE;
+inline double idleYarnSweep(double elapsedMs) {
+    return std::sin(elapsedMs / kIdleYarnMs * TAU * 2.0);
 }
 
 } // namespace cat

@@ -926,11 +926,12 @@ struct App {
     int yarnZState = 0; // 0=unsynced, 1=yarn behind cat, 2=yarn in front of cat
     double yarnReleasedMs = 0.0;
     double yarnGripTime = 0.0;
-    // 鼠标静止时自己推球：扑击动作被接受后，球绕猫脚下一圈再滚出去。
+    // 鼠标静止时自己推球：扑击动作被接受后，伸爪把球拨两下再滚出去。
     bool idleYarnPending = false;
     double yarnIdleStartMs = 0.0;
     double yarnIdleUntilMs = 0.0;
     double yarnIdleCx = 0.0, yarnIdleCy = 0.0, yarnIdleR = 0.0;
+    double yarnIdlePx = 1.0, yarnIdlePy = 0.0; // 摆动方向（垂直于猫的朝向）
 
     // 2D elastic wand bend spring state (sways smoothly with cursor movement!)
     bool wandInited = false;
@@ -2016,25 +2017,20 @@ struct App {
     }
 
     // 空闲推球：球从猫脚边出发绕一圈，转完按「松手」处理——淡出并带着圈速滚出去。
+    // 空闲推球：直接复用「左键按住拖动」那套动画——伸爪抓住球，球在爪子底下左右拨两下，
+    // 身体不转；拨完松爪，带着爪速滚出去。位置放在猫身前，摆动方向垂直于朝向。
     void startIdleYarn(double now, const cat::CatController::FrameOut& p) {
-        const double scale = sizeVal / 100.0;
-        yarnIdleCx = p.x;
-        yarnIdleCy = p.y;
-        yarnIdleR = 46.0 * scale;
+        const double scale = p.scale > 0.0 ? p.scale : sizeVal / 100.0;
+        const double yaw = p.pose.root.yaw;
+        const double front = 42.0 * scale;
+        yarnIdleCx = p.x + std::sin(yaw) * front;
+        yarnIdleCy = p.y + std::cos(yaw) * front * cat::YarnBall::SE;
+        yarnIdleR = 22.0 * scale;
+        yarnIdlePx = std::cos(yaw);                      // 垂直朝向 = 左右
+        yarnIdlePy = -std::sin(yaw) * cat::YarnBall::SE;
         yarnIdleStartMs = now;
+        beginYarn(yarnIdleCx, yarnIdleCy); // 抓住球：held + grab + 窗口尺寸
         yarnIdleUntilMs = now + cat::kIdleYarnMs;
-        yarnReleasedMs = yarnIdleUntilMs;
-        const double ballR = 17.0 * scale; // YarnBall::setBounds 里的同一个值
-        const double sx = std::clamp(yarnIdleCx + yarnIdleR, ballR, viewW - ballR);
-        const double sy = std::clamp(yarnIdleCy, ballR, viewH - ballR);
-        yarn.beginAt(sx, sy, viewW, viewH, scale);
-        yarnActive = true;
-        yarnHeld = false;
-        yarnZState = 0;
-        SpriteBox box = spriteBoxForSize(sizeVal);
-        int physYarn = std::max(64, static_cast<int>(std::lround(box.yarnDip * dpiScale)));
-        yarnWin.canvas().setScratch(&sharedScratch);
-        yarnWin.ensureSize(physYarn, physYarn);
         logf("yarn idle-play at=(%.0f,%.0f) r=%.0f", yarnIdleCx, yarnIdleCy, yarnIdleR);
     }
 
@@ -2353,7 +2349,7 @@ struct App {
             // 人一动就收球：空闲推球不该在指针旁边自己转。
             if (yarnIdleUntilMs > 0.0) {
                 yarnIdleUntilMs = 0.0;
-                yarnReleasedMs = now;
+                releaseYarn(now);
             }
             lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
             updateMonitorFor(pt);
@@ -2739,15 +2735,20 @@ struct App {
             }
         }
 
+        // 空闲推球结束：松爪，球带着爪速滚出去，再由后面的淡出逻辑收掉。
+        if (yarnIdleUntilMs > 0.0 && now >= yarnIdleUntilMs) {
+            yarnIdleUntilMs = 0.0;
+            releaseYarn(now);
+        }
+
         // Yarn ball window (only allocated & shown while dragging or fading out)
         if (yarnActive) {
             if (yarnIdleUntilMs > now) {
-                // 绕猫脚下一圈；carry() 负责滚动和速度，转完带着圈速滚出去。
-                double sx = 0.0, sy = 0.0;
-                cat::idleYarnPoint(now - yarnIdleStartMs, yarnIdleCx, yarnIdleCy, yarnIdleR, sx, sy);
-                yarn.carry(std::clamp(sx, yarn.r, viewW - yarn.r),
-                           (std::clamp(sy, yarn.r, viewH - yarn.r) + yarn.r * cat::YarnBall::CE) /
-                               cat::YarnBall::SE,
+                // 球在爪子底下左右拨；carry() 负责滚动和速度。
+                const double s = cat::idleYarnSweep(now - yarnIdleStartMs) * yarnIdleR;
+                yarn.carry(std::clamp(yarnIdleCx + s * yarnIdlePx, yarn.r, viewW - yarn.r),
+                           (std::clamp(yarnIdleCy + s * yarnIdlePy, yarn.r, viewH - yarn.r) +
+                            yarn.r * cat::YarnBall::CE) / cat::YarnBall::SE,
                            dt);
             } else if (yarnHeld) {
                 if (!yarnGrabbed) yarnGrabbed = ctrl->grab(yarn.r * 1.45 / p.scale, yarn.r * cat::YarnBall::CE);
@@ -3779,7 +3780,7 @@ int runSelfTest(HINSTANCE hInst) {
             app.prevAsyncPrimaryDown = false;
         }
 
-        // 5) 空闲推球：球从猫右边出发、不是被抓住、到点按松手淡出
+        // 5) 空闲推球：复用拖动动画——抓住球、圆心在猫身前、到点松爪
         {
             app.yarnMode = YarnMode::HideOnFileDrag;
             cat::CatController::FrameOut fp;
@@ -3787,10 +3788,12 @@ int runSelfTest(HINSTANCE hInst) {
             fp.y = 300.0;
             fp.scale = 0.78;
             app.startIdleYarn(t, fp);
-            const bool okStart = app.yarnActive && !app.yarnHeld &&
+            const bool okStart = app.yarnActive && app.yarnHeld &&
                 std::fabs(app.yarnIdleUntilMs - (t + cat::kIdleYarnMs)) < 1e-6 &&
-                app.yarn.x > fp.x + 10.0;
+                std::hypot(app.yarnIdleCx - fp.x, app.yarnIdleCy - fp.y) < 45.0;
             if (!okStart) yarnModeOk = false;
+            app.releaseYarn(t + cat::kIdleYarnMs);
+            if (!app.yarnActive || app.yarnHeld) yarnModeOk = false;
             app.cancelYarnImmediately();
             if (app.yarnActive || app.yarnIdleUntilMs != 0.0) yarnModeOk = false;
         }

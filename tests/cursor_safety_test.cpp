@@ -1067,6 +1067,541 @@ void testNativeStylePropagatesRestoreFailure() {
     CHECK(name, eventIsSignaled(f.app));
 }
 
+void testMoodVariablesStayInRange() {
+    const char* name = "mood-variables-range";
+    cat::MoodEngine m;
+    cat::MoodInputs busy;
+    busy.cursorSpeedDipPerSec = 4000.0;
+    busy.catDistDip = 10.0;
+    busy.localHour = 14; // 白天全速用：精力该涨到接近满值（夜里另有 -0.006/s 的衰减）
+    for (int i = 0; i < 600; ++i) m.tick(busy, 1.0);
+    CHECK(name, m.state().energy <= 1.0 && m.state().energy >= 0.0);
+    CHECK(name, m.state().sleepiness <= 1.0 && m.state().sleepiness >= 0.0);
+    CHECK(name, m.state().curiosity <= 1.0 && m.state().curiosity >= 0.0);
+    CHECK(name, m.state().affection <= 1.0 && m.state().affection >= 0.0);
+    CHECK(name, m.state().energy > 0.9);
+
+    cat::MoodInputs idle;
+    idle.idleSeconds = 3600.0;
+    idle.inputIdleSeconds = 3600.0; // 键盘也没动 = 人真的走了
+    idle.localHour = 3;
+    for (int i = 0; i < 600; ++i) m.tick(idle, 1.0);
+    CHECK(name, m.state().sleepiness <= 1.0 && m.state().sleepiness > 0.9);
+    // 久睡不再把体力耗到 0：留 0.30 保底，醒来才有劲（睡觉闸门仍靠 energy < 0.35）。
+    CHECK(name, m.state().energy >= 0.29 && m.state().energy <= 0.31);
+}
+
+void testMoodPresetInitialEnergy() {
+    const char* name = "mood-preset-initial-energy";
+    cat::MoodEngine lazy, normal, lively;
+    lazy.setPreset(cat::MoodPreset::Lazy);
+    normal.setPreset(cat::MoodPreset::Normal);
+    lively.setPreset(cat::MoodPreset::Lively);
+    CHECK(name, lazy.state().energy == 0.35);
+    CHECK(name, normal.state().energy == 0.60);
+    CHECK(name, lively.state().energy == 0.80);
+}
+
+void testMoodNeverSleepsWhenAlert() {
+    const char* name = "mood-no-sleep-when-alert";
+    cat::MoodEngine m;
+    cat::MoodEngine::forceStateForTest(m, 0.90, 1.0, 0.5, 0.5);
+    uint32_t rng = 12345;
+    for (int i = 0; i < 200; ++i) {
+        CHECK(name, m.decide(1000.0 + i * 30.0, rng) != cat::ClipId::LieDown);
+    }
+}
+
+void testMoodSleepsWhenTiredAndDrained() {
+    const char* name = "mood-sleep-when-tired";
+    cat::MoodEngine m;
+    cat::MoodEngine::forceStateForTest(m, 0.10, 0.95, 0.5, 0.5);
+    uint32_t rng = 1;
+    CHECK(name, m.decide(500.0, rng) == cat::ClipId::LieDown);
+}
+
+void testMoodCooldownBlocksRepeat() {
+    const char* name = "mood-cooldown-blocks-repeat";
+    cat::MoodEngine m;
+    cat::MoodEngine::forceStateForTest(m, 0.9, 0.1, 1.0, 0.5);
+    uint32_t rng = 7;
+    const cat::ClipId first = m.decide(100.0, rng);
+    CHECK(name, first != cat::ClipId::Count);
+    int actions = 0;
+    for (int i = 0; i < 10; ++i) {
+        if (m.decide(100.5 + i * 0.2, rng) != cat::ClipId::Count) ++actions;
+    }
+    CHECK(name, actions == 0); // 6s 全局间隔内不再出动作
+}
+
+void testMoodPresetActionGap() {
+    const char* name = "mood-preset-action-gap";
+    cat::MoodEngine lazy, lively;
+    lazy.setPreset(cat::MoodPreset::Lazy);
+    lively.setPreset(cat::MoodPreset::Lively);
+    CHECK(name, lively.minActionGapSeconds() < lazy.minActionGapSeconds());
+    CHECK(name, lively.minActionGapSeconds() > 0.0);
+}
+
+void testMoodHourActivityFeedback() {
+    const char* name = "mood-hour-activity-feedback";
+    cat::MoodEngine quiet, busy;
+    cat::MoodInputs q;
+    q.localHour = 14;
+    q.hourActivity = 0.0;
+    q.idleSeconds = 30.0;
+    cat::MoodInputs b = q;
+    b.hourActivity = 1.0;
+    for (int i = 0; i < 60; ++i) {
+        quiet.tick(q, 1.0);
+        busy.tick(b, 1.0);
+    }
+    CHECK(name, busy.state().energy > quiet.state().energy);
+
+    cat::MoodEngine away;
+    cat::MoodInputs a = q;
+    a.idleEwmaSeconds = 60.0;
+    a.idleSeconds = 600.0; // 远超典型闲置 3 倍 → 判定离开
+    a.inputIdleSeconds = 600.0;
+    away.tick(a, 1.0);
+    CHECK(name, away.state().curiosity < cat::MoodEngine{}.state().curiosity);
+
+    // 安静时段（这个小时你从不在）比忙碌时段更容易困。
+    cat::MoodEngine sleepQuiet, sleepBusy;
+    for (int i = 0; i < 60; ++i) {
+        sleepQuiet.tick(q, 1.0);
+        sleepBusy.tick(b, 1.0);
+    }
+    CHECK(name, sleepQuiet.state().sleepiness > sleepBusy.state().sleepiness);
+}
+
+void testMoodSpeedSmoothing() {
+    const char* name = "mood-speed-smoothing";
+    cat::MoodSpeedSmoother fresh;
+    CHECK(name, fresh.push(3000.0) == 1200.0); // 启动时无历史，按当前值钳制
+    cat::MoodSpeedSmoother s;
+    double v = 0.0;
+    // 稳态 100 DIP/s 后一次 5000 DIP/s 的甩手：钳到 1200，也只占窗口的 1/5
+    for (int i = 0; i < 10; ++i) v = s.push(100.0);
+    CHECK(name, std::fabs(v - 100.0) < 0.5);
+    v = s.push(5000.0);
+    CHECK(name, v > 100.0 && v < 400.0);
+    // 绝对上限：整窗都是尖峰也只有 1200
+    for (int i = 0; i < 5; ++i) v = s.push(5000.0);
+    CHECK(name, v <= 1200.0);
+    // 突然停手：5 秒内还有残余，之后归零（相位抖动不该瞬间断电）
+    for (int i = 0; i < 5; ++i) v = s.push(100.0);
+    v = s.push(0.0);
+    CHECK(name, v > 50.0 && v < 100.0);
+    for (int i = 0; i < 5; ++i) v = s.push(0.0);
+    CHECK(name, v == 0.0);
+}
+
+void testMoodStatsPersistsMoodState() {
+    const char* name = "mood-stats-persist-mood";
+    cat::MoodStats s;
+    s.moodState = cat::MoodState{0.31, 0.77, 0.12, 0.44};
+    s.hasMoodState = true;
+    const cat::MoodStats r = cat::MoodStats::parse(s.serialize());
+    CHECK(name, r.hasMoodState);
+    CHECK(name, std::fabs(r.moodState.energy - 0.31) < 0.01);
+    CHECK(name, std::fabs(r.moodState.sleepiness - 0.77) < 0.01);
+    CHECK(name, std::fabs(r.moodState.curiosity - 0.12) < 0.01);
+    CHECK(name, std::fabs(r.moodState.affection - 0.44) < 0.01);
+
+    // 旧版 4 行文件：不报错，也不拿默认值覆盖引擎。
+    const cat::MoodStats old = cat::MoodStats::parse("0.1 0.2\n12.0\n300.0\n20261230\n");
+    CHECK(name, !old.hasMoodState);
+    CHECK(name, old.day == 20261230);
+
+    // 写坏的第五行同样退回「无存档」
+    CHECK(name, !cat::MoodStats::parse("0\n0\n0\n0\nnan nan\n").hasMoodState);
+
+    cat::MoodEngine e;
+    e.restoreState(cat::MoodState{0.9, 0.1, 0.8, 0.7});
+    CHECK(name, std::fabs(e.state().curiosity - 0.8) < 1e-9);
+    CHECK(name, std::fabs(e.state().sleepiness - 0.1) < 1e-9);
+}
+
+void testMoodStatsRoundTrip() {
+    const char* name = "mood-stats-roundtrip";
+    cat::MoodStats s;
+    s.hour[9] = 0.75;
+    s.idleEwmaSeconds = 252.0;
+    s.activeSecondsToday = 11280.0;
+    s.day = 20261229;
+    const cat::MoodStats r = cat::MoodStats::parse(s.serialize());
+    CHECK(name, std::fabs(r.hour[9] - 0.75) < 1e-3);
+    CHECK(name, std::fabs(r.idleEwmaSeconds - 252.0) < 1e-6);
+    CHECK(name, std::fabs(r.activeSecondsToday - 11280.0) < 1e-6);
+    CHECK(name, r.day == 20261229);
+}
+
+void testMoodStatsCorruptInputIsSilent() {
+    const char* name = "mood-stats-corrupt-tolerated";
+    const cat::MoodStats r = cat::MoodStats::parse("garbage\n\nnan nan\n");
+    CHECK(name, r.hour[0] == 0.0);
+    CHECK(name, r.idleEwmaSeconds == 0.0);
+    CHECK(name, r.activeSecondsToday == 0.0);
+    // 手改/写坏成天文数字也不能让整型格式化溢出。
+    const cat::MoodStats huge = cat::MoodStats::parse("0.5\n1e308\n1e308\n1e308\n");
+    CHECK(name, huge.idleEwmaSeconds <= 86400.0);
+    CHECK(name, huge.activeSecondsToday <= 86400.0);
+    CHECK(name, huge.day <= 99999999);
+    CHECK(name, !cat::formatDurationZh(huge.activeSecondsToday).empty());
+}
+
+void testMoodStatsCountsRealActiveSeconds() {
+    const char* name = "mood-stats-real-active-seconds";
+    cat::MoodStats s;
+    s.addMinute(14, 0.6, 30.0, 20261230);
+    CHECK(name, std::fabs(s.activeSecondsToday - 30.0) < 1e-6); // 不是固定加 60 秒
+    CHECK(name, std::fabs(s.hour[14] - 0.09) < 1e-6);          // 整分钟平均值进 EWMA
+    s.addMinute(14, 0.0, 0.0, 20261230);
+    CHECK(name, std::fabs(s.activeSecondsToday - 30.0) < 1e-6); // 空转的分钟不再计入
+}
+
+void testMoodStatsDayRollsOverImmediately() {
+    const char* name = "mood-stats-rollover";
+    cat::MoodStats s;
+    s.addMinute(23, 0.5, 60.0, 20261229);
+    CHECK(name, s.activeSecondsToday > 59.0);
+    s.rollover(20261230); // 午夜刚过，不用等下一分钟采样
+    CHECK(name, s.activeSecondsToday == 0.0);
+    CHECK(name, s.day == 20261230);
+    s.rollover(20261230); // 同一天不得重复清零
+    CHECK(name, s.day == 20261230);
+}
+
+void testMoodAffectionNotPinnedAtFull() {
+    const char* name = "mood-affection-not-pinned";
+    cat::MoodInputs active;
+    active.cursorSpeedDipPerSec = 500.0;
+    active.idleSeconds = 0.0;
+    active.catDistDip = 40.0;
+    cat::MoodInputs still = active;
+    still.cursorSpeedDipPerSec = 0.0;
+    still.idleSeconds = 2.0;
+
+    // 一直在玩 → 涨到满
+    cat::MoodEngine play;
+    for (int i = 0; i < 90; ++i) play.tick(active, 1.0);
+    CHECK(name, play.state().affection > 0.95);
+
+    // 间歇使用（动 1 秒、停 9 秒）→ 必须掉下来，不能像以前被钉在 100%
+    cat::MoodEngine mix;
+    for (int i = 0; i < 120; ++i) {
+        mix.tick(active, 1.0);
+        for (int k = 0; k < 9; ++k) mix.tick(still, 1.0);
+    }
+    CHECK(name, mix.state().affection < 0.6);
+
+    // 人走开（久不动 + 远离）→ 掉到底
+    cat::MoodEngine awayE;
+    cat::MoodEngine::forceStateForTest(awayE, 0.5, 0.5, 0.5, 1.0);
+    cat::MoodInputs gone = still;
+    gone.idleSeconds = 600.0;
+    gone.inputIdleSeconds = 600.0;
+    gone.catDistDip = 1e9;
+    gone.idleEwmaSeconds = 30.0;
+    for (int i = 0; i < 200; ++i) awayE.tick(gone, 1.0);
+    CHECK(name, awayE.state().affection < 0.05);
+}
+
+void testMoodStaysAliveDuringIntermittentUse() {
+    const char* name = "mood-alive-during-use";
+    // 典型的办公节奏：动 3 秒、停 7 秒，连续 10 分钟。旧参数（阈值 60、涨 0.012/跌 0.008、
+    // 好奇要求 >200）在这条曲线下会把精力和好奇压成 0，翻滚/追尾权重全归零。
+    cat::MoodEngine e;
+    cat::MoodInputs moving;
+    moving.cursorSpeedDipPerSec = 150.0;
+    moving.catDistDip = 60.0;
+    moving.idleSeconds = 0.0;
+    moving.localHour = 14;
+    cat::MoodInputs typing = moving; // 手停但人还在（键盘活动），不算离开
+    typing.cursorSpeedDipPerSec = 0.0;
+    typing.idleSeconds = 0.5;
+    typing.inputIdleSeconds = 0.5;
+    for (int i = 0; i < 60; ++i) {
+        for (int k = 0; k < 3; ++k) e.tick(moving, 1.0);
+        for (int k = 0; k < 7; ++k) e.tick(typing, 1.0);
+    }
+    CHECK(name, e.state().energy > 0.6);
+    CHECK(name, e.state().curiosity > 0.3);
+    // 反过来：真的走开，10 分钟内必须掉到睡觉闸门以下
+    cat::MoodInputs gone = typing;
+    gone.idleSeconds = 600.0;
+    gone.inputIdleSeconds = 600.0;
+    gone.catDistDip = 1e9;
+    for (int i = 0; i < 600; ++i) e.tick(gone, 1.0);
+    CHECK(name, e.state().energy <= 0.31);
+    CHECK(name, e.state().sleepiness > 0.8);
+}
+
+void testMoodIdleEwmaTracksRealPauses() {
+    const char* name = "mood-idle-ewma-sample";
+    cat::MoodStats s;
+    // 常态：停 4 秒就动
+    for (int i = 0; i < 20; ++i) s.sampleIdle(4.0);
+    CHECK(name, std::fabs(s.idleEwmaSeconds - 4.0) < 0.2);
+    // 一次很长的离开不能把「平均闲置」拉到几分钟
+    s.sampleIdle(7200.0);
+    CHECK(name, std::fabs(s.idleEwmaSeconds - 4.0) < 0.2);
+    // 一次正常的较长停顿会把它抬起来，但不会失控
+    s.sampleIdle(60.0);
+    CHECK(name, s.idleEwmaSeconds > 8.0 && s.idleEwmaSeconds < 40.0);
+    // 0.3 秒的抖动不算一次打盹
+    const double before = s.idleEwmaSeconds;
+    s.sampleIdle(0.3);
+    CHECK(name, s.idleEwmaSeconds == before);
+}
+
+void testMoodSleepKeepsSomeEnergy() {
+    const char* name = "mood-sleep-keeps-energy";
+    cat::MoodEngine e;
+    cat::MoodEngine::forceStateForTest(e, 0.0, 1.0, 0.5, 0.5);
+    cat::MoodInputs in;
+    in.cursorSpeedDipPerSec = 0.0;
+    in.idleSeconds = 600.0; // 人已经走了十分钟
+    in.inputIdleSeconds = 600.0;
+    in.localHour = 3;
+    for (int i = 0; i < 300; ++i) e.tick(in, 1.0);
+    // 挂一夜也不会把体力耗成 0（否则醒来头半分钟抽不到动作）
+    CHECK(name, e.state().energy >= 0.29 && e.state().energy <= 0.31);
+    // 人不在时仍然强制趴下睡：闸门靠 energy < 0.35
+    uint32_t rng = 0x12345678u;
+    CHECK(name, e.decide(1000.0, rng) == cat::ClipId::LieDown);
+}
+
+void testMoodDeskWorkSettlesBelowMax() {
+    const char* name = "mood-desk-settles-below-max";
+    // 动 3 秒、停 7 秒的办公节奏跑半小时：精力、好奇都应停在中高区间，不能钉在 1.0。
+    // 钉住时 minActionGap 缩到 6 秒，89 分钟换了 371 次姿势，看着一直在抖。
+    cat::MoodEngine e;
+    cat::MoodInputs moving;
+    moving.cursorSpeedDipPerSec = 150.0;
+    moving.catDistDip = 60.0;
+    moving.idleEwmaSeconds = 20.0;
+    moving.localHour = 15;
+    cat::MoodInputs still = moving;
+    still.cursorSpeedDipPerSec = 0.0;
+    still.idleSeconds = 7.0;
+    still.inputIdleSeconds = 7.0;
+    for (int i = 0; i < 30; ++i) {
+        for (int k = 0; k < 3; ++k) e.tick(moving, 1.0);
+        for (int k = 0; k < 7; ++k) e.tick(still, 1.0);
+    }
+    CHECK(name, e.state().energy > 0.5);
+    CHECK(name, e.state().energy < 0.95);
+    CHECK(name, e.state().curiosity < 0.95);
+    CHECK(name, e.minActionGapSeconds() >= 7.0); // 不再 6 秒一个动作
+}
+
+void testMoodAwayNeedsRealInputPause() {
+    const char* name = "mood-away-needs-input-pause";
+    // 打字 5 分钟：鼠标没动（idle 300 秒），但键盘一直在，不算走开。
+    cat::MoodEngine typingE;
+    cat::MoodEngine::forceStateForTest(typingE, 0.80, 0.90, 0.5, 0.5);
+    cat::MoodInputs typing;
+    typing.idleSeconds = 300.0;
+    typing.inputIdleSeconds = 0.5;
+    typing.idleEwmaSeconds = 3.0; // 平均停顿只有几秒，3× 远小于 90 秒
+    uint32_t rng = 5;
+    typingE.tick(typing, 1.0);
+    CHECK(name, typingE.decide(1000.0, rng) != cat::ClipId::LieDown);
+
+    // 同样困，但键盘鼠标都停了 2 分钟 → 直接趴下。
+    cat::MoodEngine goneE;
+    cat::MoodEngine::forceStateForTest(goneE, 0.80, 0.90, 0.5, 0.5);
+    cat::MoodInputs gone = typing;
+    gone.inputIdleSeconds = 120.0;
+    goneE.tick(gone, 1.0);
+    CHECK(name, goneE.decide(1000.0, rng) == cat::ClipId::LieDown);
+}
+
+void testMoodAwayWindsDownWithinAMinute() {
+    const char* name = "mood-away-winds-down";
+    // 离开后约 40 秒困到闸门，而不是按 0.0025/s 玩 5 分钟。
+    cat::MoodEngine e;
+    cat::MoodInputs gone;
+    gone.idleSeconds = 300.0;
+    gone.inputIdleSeconds = 120.0;
+    gone.idleEwmaSeconds = 3.0;
+    gone.localHour = 15;
+    for (int i = 0; i < 45; ++i) e.tick(gone, 1.0);
+    CHECK(name, e.state().sleepiness > 0.8);
+    uint32_t rng = 3;
+    CHECK(name, e.decide(500.0, rng) == cat::ClipId::LieDown);
+
+    // 空桌待很久也不会把精力抽到 0（回来时能立刻有劲）。
+    for (int i = 0; i < 300; ++i) e.tick(gone, 1.0);
+    CHECK(name, e.state().energy >= 0.29 && e.state().energy <= 0.31);
+}
+
+void testMoodStatsNewDayResetsToday() {
+    const char* name = "mood-stats-day-reset";
+    cat::MoodStats s;
+    s.day = 20261228;
+    s.activeSecondsToday = 999.0;
+    s.addMinute(10, 0.5, 60.0, 20261229);
+    CHECK(name, s.activeSecondsToday < 999.0);
+    CHECK(name, s.day == 20261229);
+}
+
+void testMoodStatsEwmaBounds() {
+    const char* name = "mood-stats-ewma-bounds";
+    cat::MoodStats s;
+    for (int i = 0; i < 200; ++i) s.addMinute(14, 1.0, 60.0, 20261229);
+    CHECK(name, s.hour[14] <= 1.0 && s.hour[14] > 0.9);
+    for (int i = 0; i < 400; ++i) s.addMinute(14, 0.0, 0.0, 20261229);
+    CHECK(name, s.hour[14] >= 0.0 && s.hour[14] < 0.1);
+}
+
+void testMoodDurationFormatting() {
+    const char* name = "mood-menu-summary-text";
+    CHECK(name, cat::formatDurationZh(252.0) == L"4 分 12 秒");
+    CHECK(name, cat::formatDurationZh(11280.0) == L"3 小时 08 分");
+    CHECK(name, cat::formatDurationZh(42.0) == L"42 秒");
+}
+
+void testIdleYarnSweep() {
+    const char* name = "idle-yarn-sweep";
+    // 从中间出发，1/8 周期到最右，3/8 到最左，整周期回中间（拨两个来回）
+    CHECK(name, std::fabs(cat::idleYarnSweep(0.0)) < 1e-9);
+    CHECK(name, std::fabs(cat::idleYarnSweep(cat::kIdleYarnMs / 8.0) - 1.0) < 1e-6);
+    CHECK(name, std::fabs(cat::idleYarnSweep(cat::kIdleYarnMs / 4.0)) < 1e-6);
+    CHECK(name, std::fabs(cat::idleYarnSweep(cat::kIdleYarnMs * 0.375) + 1.0) < 1e-6);
+    CHECK(name, std::fabs(cat::idleYarnSweep(cat::kIdleYarnMs)) < 1e-6);
+    bool bounded = true;
+    for (int i = 0; i <= 200; ++i) {
+        const double v = cat::idleYarnSweep(cat::kIdleYarnMs * i / 200.0);
+        if (v < -1.0 || v > 1.0) bounded = false;
+    }
+    CHECK(name, bounded);
+}
+
+void testControllerYarnGripFollowsBall() {
+    const char* name = "idle-yarn-grip-follows-ball";
+    cat::CatController c(600.0, 500.0, 1.0);
+    double t = 0.0;
+    c.pointerMove(600.0, 500.0, 0.0);
+    cat::CatController::FrameOut out;
+    for (int i = 0; i < 90; ++i) { t += 16.0; out = c.update(0.016, t); }
+    c.grab(25.0, 8.0); // 复用拖动的磁性吸附：抓球动画
+    c.setYarnAim(true, 600.0 - 45.0, 500.0 + 20.0);
+    for (int i = 0; i < 90; ++i) { t += 16.0; out = c.update(0.016, t); }
+    const auto leftGrip = out.grip;
+    CHECK(name, leftGrip.valid && leftGrip.g > 0.5);
+    c.setYarnAim(true, 600.0 + 45.0, 500.0 + 20.0);
+    for (int i = 0; i < 90; ++i) { t += 16.0; out = c.update(0.016, t); }
+    // 爪子跟着球走，不是跟着指针
+    CHECK(name, out.grip.valid && out.grip.x > leftGrip.x + 10.0);
+}
+
+void testControllerRejectsIdleActionWhileBusy() {
+    const char* name = "idle-action-requires-idle-clip";
+    cat::CatController ctrl;
+    CHECK(name, !ctrl.requestIdleAction(cat::ClipId::Count, 0.22));
+    CHECK(name, ctrl.requestIdleAction(cat::ClipId::GroomPaw, 0.22));
+    // 一次性动作播放中不得被打断
+    CHECK(name, !ctrl.requestIdleAction(cat::ClipId::HeadShake, 0.22));
+}
+
+void testPrefsRoundTripKeepsMoodPreset() {
+    const char* name = "prefs-mood-preset-line";
+    PrefsFileBackup backup;
+    {
+        AppFixture f;
+        f.app.moodPreset = 3;
+        f.app.cursorDistDip = 96;
+        CHECK(name, f.app.savePrefs());
+        auto loaded = std::make_unique<App>();
+        loaded->loadPrefs();
+        CHECK(name, loaded->moodPreset == 3);
+        CHECK(name, loaded->cursorDistDip == 96);
+    }
+    {
+        std::ofstream out(backup.path, std::ios::trunc);
+        out << "orange\n55\n";
+        out.close();
+        auto legacy = std::make_unique<App>();
+        legacy->loadPrefs();
+        CHECK(name, legacy->moodPreset == 2); // 旧文件缺少该行 → 普通档
+        CHECK(name, legacy->cursorDistDip == 0); // 旧文件缺少该行 → 默认距离
+    }
+}
+
+void testIdleActionRejectedWhileWalking() {
+    const char* name = "idle-action-rejected-while-walking";
+    cat::CatController c(500.0, 400.0, 0.78, false);
+    c.setBounds(2560.0, 1440.0);
+    double t = 5000.0;
+    for (int i = 0; i < 20; ++i) { t += 16.0; c.update(0.016, t); }
+    bool sawWalk = false;
+    for (int i = 1; i <= 40; ++i) {
+        t += 16.0;
+        c.pointerMove(500.0 + i * 6.0, 400.0, t);
+        if (std::strcmp(c.update(0.016, t).state, "walk") == 0) sawWalk = true;
+    }
+    CHECK(name, sawWalk); // 前提：猫确实在走路，否则断言没有意义
+    CHECK(name, !c.requestIdleAction(cat::ClipId::GroomPaw, 0.22));
+}
+
+void testCursorGapPushesCatAway() {
+    const char* name = "cursor-gap-pushes-cat-away";
+    cat::CatController plain(500.0, 400.0, 0.78, false);
+    cat::CatController gapped(500.0, 400.0, 0.78, false);
+    plain.setBounds(2560.0, 1440.0);
+    gapped.setBounds(2560.0, 1440.0);
+    gapped.setCursorGapDip(120.0);
+    double t = 6000.0;
+    double plainX = 0.0, plainY = 0.0;
+    double gappedX = 0.0, gappedY = 0.0;
+    for (int i = 0; i < 120; ++i) {
+        t += 16.0;
+        plain.pointerMove(800.0, 500.0, t);
+        gapped.pointerMove(800.0, 500.0, t);
+        auto a = plain.update(0.016, t);
+        auto b = gapped.update(0.016, t);
+        plainX = a.x; plainY = a.y;
+        gappedX = b.x; gappedY = b.y;
+    }
+    // 大号系统指针：字形向右下铺开，所以猫改到指针的右上方让位。
+    CHECK(name, gappedX > plainX + 40.0);
+    CHECK(name, gappedY < plainY - 40.0);
+}
+
+void testCursorDistanceSettingPushesCatAway() {
+    const char* name = "cursor-distance-setting";
+    cat::CatController nearC(500.0, 400.0, 0.78, false);
+    cat::CatController farC(500.0, 400.0, 0.78, false);
+    nearC.setBounds(2560.0, 1440.0);
+    farC.setBounds(2560.0, 1440.0);
+    farC.setCursorDistanceDip(120.0);
+    double t = 6000.0;
+    double nearD = 0.0;
+    double farD = 0.0;
+    for (int i = 0; i < 200; ++i) {
+        t += 16.0;
+        nearC.pointerMove(800.0, 500.0, t);
+        farC.pointerMove(800.0, 500.0, t);
+        auto a = nearC.update(0.016, t);
+        auto b = farC.update(0.016, t);
+        nearD = std::hypot(a.x - 800.0, a.y - 500.0);
+        farD = std::hypot(b.x - 800.0, b.y - 500.0);
+    }
+    CHECK(name, farD > nearD + 30.0);
+    // 关掉设置要能回到原样
+    farC.setCursorDistanceDip(0.0);
+    for (int i = 0; i < 200; ++i) {
+        t += 16.0;
+        farC.pointerMove(800.0, 500.0, t);
+        auto b = farC.update(0.016, t);
+        farD = std::hypot(b.x - 800.0, b.y - 500.0);
+    }
+    CHECK(name, std::fabs(farD - nearD) < 20.0);
+}
+
 } // namespace
 
 int main() {
@@ -1103,6 +1638,36 @@ int main() {
     testResumePresentFailureDoesNotReapplyCursor();
     testSelfTestNeverTouchesSystemCursor();
     testNativeStylePropagatesRestoreFailure();
+    testMoodVariablesStayInRange();
+    testMoodPresetInitialEnergy();
+    testMoodNeverSleepsWhenAlert();
+    testMoodSleepsWhenTiredAndDrained();
+    testMoodCooldownBlocksRepeat();
+    testMoodPresetActionGap();
+    testMoodHourActivityFeedback();
+    testMoodSpeedSmoothing();
+    testMoodStatsPersistsMoodState();
+    testMoodStatsRoundTrip();
+    testMoodStatsCorruptInputIsSilent();
+    testMoodStatsCountsRealActiveSeconds();
+    testMoodStatsDayRollsOverImmediately();
+    testMoodSleepKeepsSomeEnergy();
+    testMoodDeskWorkSettlesBelowMax();
+    testMoodAwayNeedsRealInputPause();
+    testMoodAwayWindsDownWithinAMinute();
+    testMoodStaysAliveDuringIntermittentUse();
+    testMoodIdleEwmaTracksRealPauses();
+    testMoodAffectionNotPinnedAtFull();
+    testMoodStatsNewDayResetsToday();
+    testMoodStatsEwmaBounds();
+    testMoodDurationFormatting();
+    testIdleYarnSweep();
+    testControllerYarnGripFollowsBall();
+    testControllerRejectsIdleActionWhileBusy();
+    testIdleActionRejectedWhileWalking();
+    testCursorGapPushesCatAway();
+    testCursorDistanceSettingPushesCatAway();
+    testPrefsRoundTripKeepsMoodPreset();
     if (g_failures) {
         std::cerr << g_failures << " assertion(s) failed\n";
         return 1;

@@ -243,8 +243,7 @@ public:
     }
 
 private:
-    void rollMatrix(double dx, double dz) {
-        double dist = std::hypot(dx, dz);
+    void rollMatrix(double dx, double dz) {        double dist = std::hypot(dx, dz);
         if (dist < 1e-4) return;
         double ang = dist / r;
         double ax = dz / dist;
@@ -270,5 +269,13 @@ private:
     std::vector<std::vector<std::array<double, 3>>> strands_;
     std::vector<std::pair<double, double>> drawPts_;
 };
+
+// 空闲时自己拨球：在猫身前左右来回拨两下（约 2.4 秒），返回 -1..1 的偏移比例。
+// 只出偏移量，方向（垂直于猫的朝向）由调用方决定，免得球顺着身体前后滑。
+inline constexpr double kIdleYarnMs = 2400.0;
+
+inline double idleYarnSweep(double elapsedMs) {
+    return std::sin(elapsedMs / kIdleYarnMs * TAU * 2.0);
+}
 
 } // namespace cat

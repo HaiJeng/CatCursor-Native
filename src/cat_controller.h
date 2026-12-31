@@ -177,8 +177,8 @@ public:
 
     void pointerMove(double x, double y, double nowMs) {
         if (!std::isfinite(x) || !std::isfinite(y)) return;
-        x = clamp(x, 0.0, PA_);
-        y = clamp(y, 0.0, Uq_);
+        x = clamp(x, 0.0, PA_) + cursorGapDip_;
+        y = clamp(y, 0.0, Uq_) - cursorGapDip_;
         double dist = std::hypot(x - RA_.x, y - RA_.y);
         double dtMs = RA_.hasT ? (nowMs - RA_.t) : 1e9;
         if (dtMs < 0.0) nowMs = RA_.t;
@@ -205,6 +205,16 @@ public:
         bA_.until = std::max(bA_.until, std::min(nowMs, lV_ + 100.0) + TUNE_ROLL_QUIET * 1000.0);
     }
 
+    // 大号系统指针从热点向右下铺开；把跟踪点朝右下挪，猫就整体让到指针的右上方。
+    void setCursorGapDip(double gapDip) {
+        cursorGapDip_ = (gapDip > 0.0 && std::isfinite(gapDip)) ? gapDip : 0.0;
+    }
+
+    // 用户手动加的「与指针的距离」：直接加到猫的站位距离上（伸爪距离不变）。
+    void setCursorDistanceDip(double distDip) {
+        cursorDistDip_ = std::isfinite(distDip) ? std::max(0.0, distDip) : 0.0;
+    }
+
     void setFollowSpeed(int speedVal) {
         int norm = normalizeFollowSpeed(speedVal);
         if (norm == followSpeed_) return;
@@ -214,6 +224,7 @@ public:
     }
 
     void setFunAnimations(bool enabled) {
+        idleScheduleExternal_ = enabled; // 引擎接管时停用旧的写死待机计时
         funAnims_ = enabled;
         if (!enabled) {
             mq_ = false;
@@ -383,6 +394,13 @@ public:
             mA_.on = false;
             mA_.tug = false;
         }
+    }
+
+    // 空闲推球：朝向盯着球（屏幕 DIP 坐标），每帧喂球当前位置；关掉就回到看指针。
+    void setYarnAim(bool active, double dipX, double dipY) {
+        yarnAimOn_ = active;
+        yarnAimX_ = dipX;
+        yarnAimY_ = dipY;
     }
 
     // Trigger clip for self-test / demo
@@ -577,7 +595,8 @@ public:
                 nA_ = ClipId::Idle; WA_ = 0.0; XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
             } else if (pA_.t >= 1.0) {
                 switchState(ClipId::Sit, 0.24);
-                XA_ = 1.65; // relax briefly in Sit then curl up into LieDown -> Sleep if user stays idle
+                // 情绪引擎接管时保持静坐等待调度；关闭彩蛋动画时沿用旧行为自动趴下。
+                XA_ = idleScheduleExternal_ ? 0.0 : 1.65;
             }
         } else if (pA_.name == ClipId::Wake) {
             bool fast = !pA_.full;
@@ -590,7 +609,7 @@ public:
             }
             if (pA_.full && (U > std::max(26.0, FA_) || (S > 260.0 && U > FA_ + 8.0))) wakeUp(true);
             if (fast ? (pA_.t >= riseAt_) : (pA_.t >= 1.0)) {
-                if (!fast && funAnims_ && !D && lV_ >= nextBigStretchMs_) {
+                if (!fast && !idleScheduleExternal_ && funAnims_ && !D && lV_ >= nextBigStretchMs_) {
                     nextBigStretchMs_ = lV_ + 16000.0;
                     switchState(ClipId::BigStretch, 0.18);
                     XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
@@ -605,11 +624,12 @@ public:
                 wakeUp(U > 26.0 || S > 260.0 || mq_);
             } else if (pA_.name == ClipId::LieDown && pA_.t >= 1.0) {
                 switchState(ClipId::Sleep, 0.05);
-            } else if (pA_.name == ClipId::Sit && funAnims_ && !edgePerch_ && XA_ > 1.45 && lV_ >= nextIdlePlayMs_) {
+            } else if (!idleScheduleExternal_ && pA_.name == ClipId::Sit && funAnims_ && !edgePerch_ &&
+                       XA_ > 1.45 && lV_ >= nextIdlePlayMs_) {
                 nextIdlePlayMs_ = lV_ + 20000.0;
                 idlePlayToggle_ = !idlePlayToggle_;
                 switchState(idlePlayToggle_ ? ClipId::GroomPaw : ClipId::TailChase, 0.22);
-            } else if (pA_.name == ClipId::Sit && XA_ > 2.2) {
+            } else if (!idleScheduleExternal_ && pA_.name == ClipId::Sit && XA_ > 2.2) {
                 switchState(ClipId::LieDown, 0.12, sitAt_);
             }
         } else if (pA_.name == ClipId::Loading) {
@@ -1246,6 +1266,22 @@ public:
         return lastOut_;
     }
 
+    // External idle scheduler entry: only accepts a switch while the cat is in a
+    // loopable resting clip, so one-shot actions are never cut in half.
+    bool requestIdleAction(ClipId next, double blendDur) {
+        if (next == ClipId::Count) return false;
+        if (pA_.name != ClipId::Idle && pA_.name != ClipId::Sit) return false;
+        if (Z_.active) return false; // 正在走路/奔跑：换动作会让身体平移、腿却不动
+        if (RA_.hasT && lV_ - RA_.t < 2000.0) return false; // 指针刚动过，等它真正停下来
+        switchState(next, blendDur);
+        nA_ = ClipId::Idle;
+        WA_ = 0.0;
+        XA_ = 0.0;
+        Sq_ = {RA_.x, RA_.y};
+        FA_ = 0.0;
+        return true;
+    }
+
 private:
     static constexpr double TUNE_JUMP_PX = 150.0;
     static constexpr double TUNE_WALK_ON = 20.0;
@@ -1274,6 +1310,11 @@ private:
 
     inline double wq(double x) const { return x / GA_; }
     inline double Bq(double y) const { return y / (GA_ * DV); }
+
+    // 猫站立的距离：伸爪距离 + 用户设置（DIP 换算到世界坐标的竖直方向）。
+    inline double standoff() const {
+        return oA_ + cursorDistDip_ / (std::max(GA_, 0.1) * DV);
+    }
     inline double toScrX(double x) const { return x * GA_; }
     inline double toScrY(double z) const { return z * GA_ * DV; }
 
@@ -1716,8 +1757,8 @@ private:
             double d = std::hypot(x, gA); if (d < 1e-9) d = 1.0;
             double TA = std::min(1.0, 700.0 * dt / d);
             t_.x += x * TA; t_.z += gA * TA;
-        } else if (m > oA_) {
-            double x = m - oA_, gA;
+        } else if (m > standoff()) {
+            double x = m - standoff(), gA;
             if (w_.active) {
                 if (isClassicFollow()) {
                     w_.max = std::max(w_.max, x / 0.35);
@@ -1754,10 +1795,10 @@ private:
             m = std::hypot(S, U); if (m < 1e-6) m = 1e-6;
             double x = std::sin(q_), gA = std::cos(q_);
             double TA = (m < 0.45 * oA_) ? 1.0 : ss(-0.1, 0.7, (S * x + U * gA) / m);
-            double NA = S - oA_ * x, Cq = U - oA_ * gA;
+            double NA = S - standoff() * x, Cq = U - standoff() * gA;
             double K = std::hypot(NA, Cq);
             double denom = std::hypot(NA, Cq * FQ); if (denom < 1e-9) denom = 1.0;
-            double sA = 200.0 * (K / denom) * TA * (1.0 - 0.92 * ss(260.0, 700.0, D)) * (m < oA_ + 0.5 ? 1.0 : 0.4) * (P_ ? 0.15 : 1.0);
+            double sA = 200.0 * (K / denom) * TA * (1.0 - 0.92 * ss(260.0, 700.0, D)) * (m < standoff() + 0.5 ? 1.0 : 0.4) * (P_ ? 0.15 : 1.0);
             double dA = ss(4.0, 13.0, L_) * (1.0 - ss(95.0, 125.0, D));
             double proj = vel.x * x + vel.z * gA;
             double KA = (1.0 - 0.85 * dA * ss(4.0, 25.0, -proj)) * std::min(K * (1.0 - std::exp(-dt / 0.06)), sA * dt);
@@ -2025,7 +2066,10 @@ private:
             bool isPaw = ((pawMask >> idx) & 1) != 0;
             if (mA_.active && !j_.active && isPaw) {
                 double Dq = std::cos(q_), bq = std::sin(q_), QV = mA_.g;
-                double hV = C_.x - (t_.x + oA_ * bq), Yq = C_.z - (t_.z + oA_ * Dq);
+                // 空闲推球时爪子的目标就是球本身，不是指针。
+                double aTx = yarnAimOn_ ? wq(yarnAimX_) : C_.x;
+                double aTz = yarnAimOn_ ? Bq(yarnAimY_) : C_.z;
+                double hV = aTx - (t_.x + oA_ * bq), Yq = aTz - (t_.z + oA_ * Dq);
                 double CA = std::hypot(hV, Yq);
                 if (CA > 26.0) { hV *= 26.0 / CA; Yq *= 26.0 / CA; }
                 mA_.x = t_.x + oA_ * bq + hV;
@@ -2074,6 +2118,8 @@ private:
     double GA_ = 1.0;
     bool kA_ = false;
     double PA_ = 1e30, Uq_ = 1e30;
+    double cursorGapDip_ = 0.0;
+    double cursorDistDip_ = 0.0;
 
     // Pointer & shake state
     struct { double x = 0, y = 0, t = 0; bool hasT = false, seen = false; std::vector<HistPt> hist; } RA_;
@@ -2088,6 +2134,10 @@ private:
     // Root motion
     Vec2 t_{0, 0}, l_{0, 0}, C_{0, 0};
     double q_ = HA, V_ = 0.0, r_ = 0.0, g_ = HA;
+    // 空闲推球时爪子去够球（屏幕 DIP）：拖动动画的磁性吸附目标从指针换成球，
+    // 这样球就在爪子上，看起来是猫自己在拨球。
+    bool yarnAimOn_ = false;
+    double yarnAimX_ = 0.0, yarnAimY_ = 0.0;
     struct { bool active = false; double v = 0, max = 0; } w_;
     int followSpeed_ = kFollowSpeedDefault;
     double chaseV_ = 720.0;
@@ -2108,6 +2158,7 @@ private:
     // Playful animation state & cooldowns (zero heap allocation, ~120 bytes total)
     bool funAnims_ = true;
     bool edgePerch_ = false;
+    bool idleScheduleExternal_ = false; // 情绪引擎接管待机动作后，旧的写死计时全部让位
     bool idlePlayToggle_ = false;
     int wallEdge_ = 0, wallStretchSide_ = -1, lastWallSide_ = 0;
     bool wallStretchedThisVisit_ = false;

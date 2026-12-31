@@ -2,6 +2,7 @@
 
 #include "app_version.h"
 #include "canvas2d.h"
+#include "cat_mood.h"
 #include <windows.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
@@ -36,6 +37,7 @@ public:
         int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 3=LaserDot, 4=Dot
         int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
         int followSpeed = 100;     // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
+        int cursorDistDip = 0;     // 0..160 extra gap between cat and pointer, in DIP
         int fpsCap = 0;            // 0=Auto, 60, 30
         int langMode = 0;          // 0=Auto, 1=Zh, 2=En
         bool isEnglish = false;    // resolved display language
@@ -49,11 +51,16 @@ public:
         bool userPaused = false;
         bool autoPaused = false;
         double liveFps = 0.0;
+        int moodPreset = 2;            // 1=Lazy 2=Normal 3=Lively
+        int localHour = 0;             // highlights the current hour in the 24h chart
+        cat::MoodState mood{};
+        cat::MoodStats stats{};
     };
 
     using ActionCallback      = std::function<void(UINT cmdId, bool closeAfter)>;
     using OpacityCallback     = std::function<void(int pct, bool saveNow)>;
     using FollowSpeedCallback = std::function<void(int speedVal, bool saveNow)>;
+    using CursorDistCallback  = std::function<void(int dip, bool saveNow)>;
     using StateGetter         = std::function<State()>;
 
     struct CmdIds {
@@ -68,6 +75,7 @@ public:
         UINT autoFs, funAnims, pawPads, pawprints, textFade, hideCapture, autoStart;
         UINT checkUpdates;
         UINT togglePause, exitApp;
+        UINT moodLazy, moodNormal, moodLively;
     };
 
     ~LiquidGlassMenu() { close(); }
@@ -146,6 +154,11 @@ public:
             int finalSpd = getState_ ? getState_().followSpeed : 100;
             onFollowSpeed_(finalSpd, true);
         }
+        if (wasOpen && cursorDistDirty_ && onCursorDist_) {
+            cursorDistDirty_ = false;
+            int finalDist = getState_ ? getState_().cursorDistDip : 0;
+            onCursorDist_(finalDist, true);
+        }
         closeSubmenu();
         destroySurface(mainSurf_);
         releaseSharedResources();
@@ -190,7 +203,8 @@ public:
     bool open(HINSTANCE hInst, POINT anchorPt, const RECT& workRect, double dpiScale,
               const CmdIds& ids, StateGetter getter, ActionCallback onAction, bool excludeCapture,
               bool showVisible = true, OpacityCallback onOpacity = nullptr,
-              FollowSpeedCallback onFollowSpeed = nullptr) {
+              FollowSpeedCallback onFollowSpeed = nullptr,
+              CursorDistCallback onCursorDist = nullptr) {
         close();
         dismissedByTrayMs_ = 0;
         hInst_ = hInst;
@@ -199,8 +213,10 @@ public:
         onAction_ = std::move(onAction);
         onOpacity_ = std::move(onOpacity);
         onFollowSpeed_ = std::move(onFollowSpeed);
+        onCursorDist_ = std::move(onCursorDist);
         opacityDirty_ = false;
         followSpeedDirty_ = false;
+        cursorDistDirty_ = false;
         excludeCapture_ = excludeCapture;
         showVisible_ = showVisible;
         workRect_ = workRect;
@@ -415,7 +431,10 @@ private:
         Radio,
         Action,
         Slider,
-        Header
+        Header,
+        MoodBars,
+        Sparkline,
+        StatusText
     };
 
     enum class IconId {
@@ -427,7 +446,8 @@ private:
         Interact,
         Settings,
         Pause,
-        Exit
+        Exit,
+        Mood
     };
 
     struct MenuRow {
@@ -572,6 +592,9 @@ private:
     LRESULT handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const bool isSub = (hwnd == subSurf_.hwnd);
         switch (msg) {
+            case WM_TIMER:
+                if (isSub && wp == 1 && openSubIdx_ == 8) renderSubAndPresent();
+                return 0;
             case WM_ERASEBKGND:
                 return 1;
             case WM_MOUSEACTIVATE:
@@ -629,6 +652,11 @@ private:
                             followSpeedDirty_ = false;
                             int curSpd = getState_ ? getState_().followSpeed : 100;
                             onFollowSpeed_(curSpd, true);
+                        }
+                        if (cursorDistDirty_ && onCursorDist_) {
+                            cursorDistDirty_ = false;
+                            int curDist = getState_ ? getState_().cursorDistDip : 0;
+                            onCursorDist_(curDist, true);
                         }
                     }
                     if (subPressed_ != -1) {
@@ -869,6 +897,7 @@ private:
         // Group 2: Two clean grouped 2-level submenus (zero awkward 3-level aiming!)
         addRow(RowKind::Submenu, IconId::Interact, 0, 0, 3, false, L"互动与跟随", L"Behavior & Follow");
         addRow(RowKind::Submenu, IconId::Settings, 0, 0, 4, false, L"设置",       L"Settings");
+        addRow(RowKind::Submenu, IconId::Mood,     0, 0, 8, false, L"状态",       L"Status");
 
         addDiv();
 
@@ -917,10 +946,19 @@ private:
             addRadio(ids_.followReset,   100, 7, L"恢复默认 (1.0×)",     L"Reset to 1.0×");
             addRadio(ids_.followClassic,   2, 7, L"经典跟手",            L"Classic");
             addDiv();
+            addHdr(L"与指针的距离", L"Gap from Pointer");
+            subItems_.push_back({itemX, y, itemW, 34.0, RowKind::Slider, IconId::None, 0, 0, 9, false, L"", L""});
+            y += 34.0;
+            addDiv();
             addHdr(L"拖动毛线球", L"Drag Yarn Ball");
             addRadio(ids_.yarnHideFile, 1, 3, L"拖动文件时隐藏", L"Hide on File Drag");
             addRadio(ids_.yarnAlways,   0, 3, L"始终显示",       L"Always Show");
             addRadio(ids_.yarnOff,      2, 3, L"仅伸爪推动",     L"Off (Push Pose Only)");
+            addDiv();
+            addHdr(L"性格", L"Personality");
+            addRadio(ids_.moodLazy,   1, 8, L"慵懒", L"Lazy");
+            addRadio(ids_.moodNormal, 2, 8, L"普通", L"Normal");
+            addRadio(ids_.moodLively, 3, 8, L"活泼", L"Lively");
             finishSub(wDip);
             return;
         }
@@ -986,6 +1024,35 @@ private:
             return;
         }
 
+        if (subIdx == 8) {
+            // Status: four mood bars + 24-hour activity + two summary lines.
+            double wDip = isEnglish ? 232.0 : 220.0;
+            double itemX = ox + PAD_H;
+            double itemW = wDip - PAD_H * 2.0;
+            auto addHdr = [&](const wchar_t* zh, const wchar_t* en) {
+                subItems_.push_back({itemX, y, itemW, HDR_H, RowKind::Header, IconId::None, 0, 0, -1, false, zh, en});
+                y += HDR_H;
+            };
+            auto addDiv = [&]() {
+                subDividers_.push_back(y + 4.0);
+                y += 9.0;
+            };
+            addHdr(L"情绪", L"Mood");
+            subItems_.push_back({itemX, y, itemW, 72.0, RowKind::MoodBars, IconId::None, 0, 0, -1, false, L"", L""});
+            y += 72.0;
+            addDiv();
+            addHdr(L"24 小时活跃度", L"Activity (24h)");
+            subItems_.push_back({itemX, y, itemW, 62.0, RowKind::Sparkline, IconId::None, 0, 0, -1, false, L"", L""});
+            y += 62.0;
+            addDiv();
+            subItems_.push_back({itemX, y, itemW, HDR_H, RowKind::StatusText, IconId::None, 0, 3, -1, false, L"", L""});
+            y += HDR_H;
+            subItems_.push_back({itemX, y, itemW, HDR_H, RowKind::StatusText, IconId::None, 0, 4, -1, false, L"", L""});
+            y += HDR_H;
+            finishSub(wDip);
+            return;
+        }
+
         struct SubOpt { UINT cmdId; int val; const wchar_t* zh; const wchar_t* en; };
         std::vector<SubOpt> opts;
         double wDip = 148.0;
@@ -1032,6 +1099,7 @@ private:
 
     void closeSubmenu() {
         subDraggingSlider_ = false;
+        if (subSurf_.hwnd) KillTimer(subSurf_.hwnd, 1);
         destroySurface(subSurf_);
         subItems_.clear();
         subDividers_.clear();
@@ -1056,11 +1124,21 @@ private:
         return std::clamp(raw, 50, 300);
     }
 
+    static int cursorDistFromSliderX(const MenuRow& it, double dipX) {
+        // 0..160 DIP, snapped to 4 DIP so the thumb does not jitter.
+        int raw = static_cast<int>(std::lround(sliderFracFromX(it, dipX) * 160.0 / 4.0)) * 4;
+        return std::clamp(raw, 0, 160);
+    }
+
     void applySliderDrag(const MenuRow& it, double dipX, bool saveNow) {
         if (it.subIdx == 7) {
             int spd = followSpeedFromSliderX(it, dipX);
             followSpeedDirty_ = !saveNow;
             if (onFollowSpeed_) onFollowSpeed_(spd, saveNow);
+        } else if (it.subIdx == 9) {
+            int dist = cursorDistFromSliderX(it, dipX);
+            cursorDistDirty_ = !saveNow;
+            if (onCursorDist_) onCursorDist_(dist, saveNow);
         } else {
             int pct = opacityFromSliderX(it, dipX);
             opacityDirty_ = !saveNow;
@@ -1134,6 +1212,7 @@ private:
         }
 
         renderSubAndPresent();
+        if (subIdx == 8) SetTimer(subSurf_.hwnd, 1, 1000, nullptr); // 状态面板每秒刷新，打开的是一条活数据
         if (showVisible_) {
             ShowWindow(subSurf_.hwnd, SW_SHOWNOACTIVATE);
             if (useNativeAcrylic_) {
@@ -1367,6 +1446,7 @@ private:
                 case 5: return st.langMode == it.val;
                 case 6: return st.opacityPct == it.val;
                 case 7: return st.followSpeed == it.val;
+                case 8: return st.moodPreset == it.val;
             }
         }
         return false;
@@ -1480,6 +1560,15 @@ private:
                 c.stroke();
                 break;
             }
+            case IconId::Mood: {
+                // Three rising bars: activity / mood readout
+                c.beginPath();
+                c.moveTo(cx - 4.0, cy + 4.0); c.lineTo(cx - 4.0, cy + 0.4);
+                c.moveTo(cx,       cy + 4.0); c.lineTo(cx,       cy - 2.8);
+                c.moveTo(cx + 4.0, cy + 4.0); c.lineTo(cx + 4.0, cy - 4.8);
+                c.stroke();
+                break;
+            }
             default:
                 break;
         }
@@ -1570,6 +1659,7 @@ private:
             }
             if (it.kind == RowKind::Slider) {
                 bool isSpeed = (it.subIdx == 7);
+                bool isDist = (it.subIdx == 9);
                 double frac = 1.0;
                 wchar_t valBuf[24]{};
                 if (isSpeed) {
@@ -1580,6 +1670,14 @@ private:
                         wcscpy_s(valBuf, st.isEnglish ? L"Classic" : L"经典");
                     } else {
                         swprintf_s(valBuf, L"%.1f\x00D7", spd / 100.0);
+                    }
+                } else if (isDist) {
+                    int d = std::clamp(st.cursorDistDip, 0, 160);
+                    frac = static_cast<double>(d) / 160.0;
+                    if (d == 0) {
+                        wcscpy_s(valBuf, st.isEnglish ? L"Default" : L"默认");
+                    } else {
+                        swprintf_s(valBuf, L"+%d", d);
                     }
                 } else {
                     int pct = std::clamp(st.opacityPct, 20, 100);
@@ -1619,6 +1717,83 @@ private:
                 c.setFillStyle(colAccent); c.fill();
 
                 drawTextAA(sf, valBuf, tx1 + 4.0, it.y, 44.0, it.h, colText, DT_RIGHT);
+                continue;
+            }
+
+            if (it.kind == RowKind::MoodBars) {
+                const RGBA accent = darkTheme_ ? RGBA::fromHex(0x60CDFF) : RGBA::fromHex(0x0067C0);
+                const RGBA track = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.18)
+                                              : RGBA::fromFloatAlpha(0, 0, 0, 0.14);
+                struct BarDef { const wchar_t* zh; const wchar_t* en; double v; };
+                const BarDef bars[4] = {
+                    {L"精力", L"Energy",    st.mood.energy},
+                    {L"困倦", L"Sleepy",    st.mood.sleepiness},
+                    {L"好奇", L"Curious",   st.mood.curiosity},
+                    {L"黏人", L"Affection", st.mood.affection},
+                };
+                const double rh = it.h / 4.0;
+                const double barX = it.x + gutterW + 34.0;
+                const double barW = std::max(12.0, it.w - gutterW - 34.0 - 38.0);
+                for (int b = 0; b < 4; ++b) {
+                    const double rowY = it.y + rh * b;
+                    const double barCy = rowY + rh * 0.5;
+                    drawTextAA(sf, st.isEnglish ? bars[b].en : bars[b].zh, it.x + gutterW, rowY, 32.0, rh,
+                               colText, DT_LEFT);
+                    traceRoundRect(c, barX, barCy - 2.0, barW, 4.0, 2.0);
+                    c.setFillStyle(track);
+                    c.fill();
+                    const double fill = std::clamp(bars[b].v, 0.0, 1.0) * barW;
+                    if (fill > 1.0) {
+                        traceRoundRect(c, barX, barCy - 2.0, fill, 4.0, 2.0);
+                        c.setFillStyle(accent);
+                        c.fill();
+                    }
+                    wchar_t pct[8]{};
+                    swprintf_s(pct, L"%d%%", static_cast<int>(bars[b].v * 100.0 + 0.5));
+                    drawTextAA(sf, pct, it.x + it.w - 36.0, rowY, 32.0, rh, colText, DT_RIGHT);
+                }
+                continue;
+            }
+
+            if (it.kind == RowKind::Sparkline) {
+                const RGBA accent = darkTheme_ ? RGBA::fromHex(0x60CDFF) : RGBA::fromHex(0x0067C0);
+                const RGBA track = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.14)
+                                              : RGBA::fromFloatAlpha(0, 0, 0, 0.10);
+                const double plotH = it.h - 15.0;
+                const double baseY = it.y + plotH;
+                const double slot = (it.w - gutterW - 4.0) / cat::MoodStats::kHours;
+                const double barW = std::max(1.0, slot - 2.0);
+                for (int h = 0; h < cat::MoodStats::kHours; ++h) {
+                    const double x = it.x + gutterW + slot * h;
+                    const double v = std::clamp(st.stats.hour[static_cast<size_t>(h)], 0.0, 1.0);
+                    traceRoundRect(c, x, it.y + (plotH - 2.0), barW, 2.0, 1.0);
+                    c.setFillStyle(track);
+                    c.fill();
+                    const double bh = std::max(1.5, v * (plotH - 2.0));
+                    traceRoundRect(c, x, baseY - bh, barW, bh, 1.0);
+                    c.setFillStyle(h == st.localHour
+                                       ? accent
+                                       : RGBA::fromFloatAlpha(darkTheme_ ? 255 : 0, darkTheme_ ? 255 : 0,
+                                                              darkTheme_ ? 255 : 0, 0.55));
+                    c.fill();
+                }
+                drawTextAA(sf, L"0", it.x + gutterW, baseY + 1.0, 16.0, 14.0, colHeader, DT_LEFT);
+                drawTextAA(sf, L"12", it.x + gutterW + it.w * 0.5 - 20.0, baseY + 1.0, 24.0, 14.0,
+                           colHeader, DT_CENTER);
+                drawTextAA(sf, L"23", it.x + it.w - 22.0, baseY + 1.0, 20.0, 14.0, colHeader, DT_RIGHT);
+                continue;
+            }
+
+            if (it.kind == RowKind::StatusText) {
+                const std::wstring idle = cat::formatDurationZh(st.stats.idleEwmaSeconds);
+                const std::wstring active = cat::formatDurationZh(st.stats.activeSecondsToday);
+                wchar_t buf[96]{};
+                if (it.val == 3) {
+                    swprintf_s(buf, st.isEnglish ? L"Typical idle   %s" : L"平均闲置   %s", idle.c_str());
+                } else {
+                    swprintf_s(buf, st.isEnglish ? L"Active today   %s" : L"今日活跃   %s", active.c_str());
+                }
+                drawTextAA(sf, buf, it.x + gutterW, it.y, it.w - gutterW - 6.0, it.h, colText, DT_LEFT);
                 continue;
             }
 
@@ -1708,6 +1883,7 @@ private:
     ActionCallback onAction_;
     OpacityCallback onOpacity_;
     FollowSpeedCallback onFollowSpeed_;
+    CursorDistCallback onCursorDist_;
     RECT workRect_{};
     bool excludeCapture_ = false;
     bool useNativeAcrylic_ = false;
@@ -1715,6 +1891,7 @@ private:
     bool subDraggingSlider_ = false;
     bool opacityDirty_ = false;
     bool followSpeedDirty_ = false;
+    bool cursorDistDirty_ = false;
 
     double dpi_ = 1.0;
     double padDip_ = 0.0;

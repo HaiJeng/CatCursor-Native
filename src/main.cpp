@@ -16,6 +16,7 @@
 #include "cat_clips.h"
 #include "cat_rig.h"
 #include "cat_controller.h"
+#include "cat_mood.h"
 #include "yarn.h"
 #include "laser.h"
 #include "tray_menu.h"
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -78,6 +80,9 @@ constexpr UINT IDM_OPACITY_RESET     = 1050;
 constexpr UINT IDM_FOLLOW_RESET      = 1051;
 constexpr UINT IDM_FOLLOW_CLASSIC    = 1053;
 constexpr UINT IDM_CHECK_UPDATES     = 1055;
+constexpr UINT IDM_MOOD_LAZY         = 1056;
+constexpr UINT IDM_MOOD_NORMAL       = 1057;
+constexpr UINT IDM_MOOD_LIVELY       = 1058;
 constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
 
@@ -749,7 +754,7 @@ UpdateCheckOutcome queryLatestReleaseWinHttp() {
             }
             HINTERNET hConn = pConn(hSess, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
             if (hConn) {
-                HINTERNET hReq = pReq(hConn, L"HEAD", L"/Nemo-TuTu/CatCursor-Native/releases/latest",
+                HINTERNET hReq = pReq(hConn, L"HEAD", cat::kReleasesLatestPath,
                                       nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
                 if (hReq) {
                     DWORD disableRedir = WINHTTP_DISABLE_REDIRECTS;
@@ -829,6 +834,7 @@ struct App {
     int opacityPct = 100; // 20..100 continuous global opacity ceiling
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
     int followSpeed = cat::kFollowSpeedDefault; // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
+    int cursorDistDip = 0;                      // 0..160 extra gap between cat and pointer
     std::atomic<bool> updateCheckRunning{false};
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
@@ -839,6 +845,30 @@ struct App {
     bool showPawPads = true;    // default ON; toggleable in Settings
     bool showPawprints = false; // default OFF; toggleable in Settings
     bool fadeOnTextSelect = true;
+
+    // Mood engine: slow personality variables + local habit statistics.
+    cat::MoodEngine mood;
+    int moodPreset = 2; // 1=Lazy 2=Normal 3=Lively (preferences.txt last line)
+    cat::MoodStats moodStats;
+    uint32_t moodRng = 0x9E3779B9u;
+    double moodTickAccum = 0.0;
+    double moodMinuteAccum = 0.0;
+    double moodMinuteSpeedSum = 0.0;
+    double moodMinuteActiveSec = 0.0;
+    int moodMinuteSamples = 0;
+    double moodStatsSaveAccum = 0.0;
+    double cursorSpeedEwma = 0.0;
+    cat::MoodSpeedSmoother moodSpeed; // 喂给引擎的 5 秒平滑速度（DIP/s）
+    double moodPrevCursorX = 0.0;
+    double moodPrevCursorY = 0.0;
+    double moodPrevCursorMs = -1.0;
+    double moodLastMs = -1.0;
+    // 开发日志（--log 才有）。只记事件，不记每帧，正常使用不建文件。
+    HANDLE devLog = INVALID_HANDLE_VALUE;
+    int lastLogClip = -1;
+    bool lastLogOk = false;
+    double devLogNextMs = 0.0;
+    int devLogWheel = 0;
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
@@ -896,6 +926,12 @@ struct App {
     int yarnZState = 0; // 0=unsynced, 1=yarn behind cat, 2=yarn in front of cat
     double yarnReleasedMs = 0.0;
     double yarnGripTime = 0.0;
+    // 鼠标静止时自己推球：扑击动作被接受后，伸爪把球拨两下再滚出去。
+    bool idleYarnPending = false;
+    double yarnIdleStartMs = 0.0;
+    double yarnIdleUntilMs = 0.0;
+    double yarnIdleCx = 0.0, yarnIdleCy = 0.0, yarnIdleR = 0.0;
+    double yarnIdlePx = 1.0, yarnIdlePy = 0.0; // 摆动方向（垂直于猫的朝向）
 
     // 2D elastic wand bend spring state (sways smoothly with cursor movement!)
     bool wandInited = false;
@@ -935,6 +971,83 @@ struct App {
     }
 
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
+    std::wstring moodStatsPath() const { return getExeDir() + L"\\mood_stats.txt"; }
+
+    // 开发日志：只有带 --log 启动才写，正常使用不建文件、不产生任何 IO。
+    void openDevLog() {
+        const std::wstring path = getExeDir() + L"\\catcursor.log";
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) &&
+            (static_cast<unsigned long long>(fad.nFileSizeHigh) << 32 | fad.nFileSizeLow) >
+                8ull * 1024 * 1024) {
+            MoveFileExW(path.c_str(), (path + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        devLog = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
+    void closeDevLog() {
+        if (devLog == INVALID_HANDLE_VALUE) return;
+        CloseHandle(devLog);
+        devLog = INVALID_HANDLE_VALUE;
+    }
+
+    void logf(const char* fmt, ...) {
+        if (devLog == INVALID_HANDLE_VALUE) return;
+        SYSTEMTIME lt{};
+        GetLocalTime(&lt);
+        char buf[512];
+        int n = snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%03d ", lt.wHour, lt.wMinute,
+                         lt.wSecond, lt.wMilliseconds);
+        if (n < 0 || n >= static_cast<int>(sizeof(buf)) - 1) return;
+        va_list ap;
+        va_start(ap, fmt);
+        const int m = vsnprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), fmt, ap);
+        va_end(ap);
+        if (m < 0) return;
+        n += m;
+        if (n > static_cast<int>(sizeof(buf)) - 2) n = static_cast<int>(sizeof(buf)) - 2;
+        buf[n++] = '\n';
+        DWORD written = 0;
+        // 每行都落盘：卡死或崩溃时也要留下最后几行。
+        WriteFile(devLog, buf, static_cast<DWORD>(n), &written, nullptr);
+        FlushFileBuffers(devLog);
+    }
+
+    void loadMoodStats() {
+        std::ifstream in(moodStatsPath());
+        if (!in) return;
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        moodStats = cat::MoodStats::parse(text);
+        // 本函数必须在 loadPrefs 之后调用：setPreset 会重置精力，否则存档被覆盖。
+        if (moodStats.hasMoodState) mood.restoreState(moodStats.moodState);
+    }
+
+    bool saveMoodStats() {
+        // 存档时顺手补上当前情绪，重启后猫「记得」刚才多累、多好奇。
+        moodStats.moodState = mood.state();
+        moodStats.hasMoodState = true;
+        const std::wstring path = moodStatsPath();
+        const std::wstring tempPath = path + L".tmp";
+        const std::string data = moodStats.serialize();
+        HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+            written == data.size();
+        CloseHandle(file);
+        if (!ok) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        if (!MoveFileExW(tempPath.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        return true;
+    }
 
     static cat::CatCoat parseCoatName(const std::string& raw) {
         std::string c = raw;
@@ -1018,6 +1131,15 @@ struct App {
         if (f >> pp && (pp == 0 || pp == 1)) {
             showPawPads = (pp != 0);
         }
+        int mp = 2;
+        if (f >> mp && (mp >= 1 && mp <= 3)) {
+            moodPreset = mp;
+            mood.setPreset(static_cast<cat::MoodPreset>(moodPreset));
+        }
+        int cd = 0;
+        if (f >> cd && cd >= 0 && cd <= 160) {
+            cursorDistDip = cd;
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
@@ -1030,7 +1152,8 @@ struct App {
             (hideFromCapture ? "1\n" : "0\n") + (funAnimations ? "1\n" : "0\n") +
             (fadeOnTextSelect ? "1\n" : "0\n") + std::to_string(static_cast<int>(langMode)) + "\n" +
             std::to_string(opacityPct) + "\n" + std::to_string(followSpeed) + "\n" +
-            (showPawprints ? "1\n" : "0\n") + (showPawPads ? "1\n" : "0\n");
+            (showPawprints ? "1\n" : "0\n") + (showPawPads ? "1\n" : "0\n") +
+            std::to_string(moodPreset) + "\n" + std::to_string(cursorDistDip) + "\n";
         HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return false;
@@ -1451,7 +1574,8 @@ struct App {
             IDM_LANG_AUTO, IDM_LANG_ZH, IDM_LANG_EN,
             IDM_AUTO_FS, IDM_FUN_ANIMS, IDM_PAW_PADS, IDM_PAWPRINTS, IDM_TEXT_FADE, IDM_HIDE_CAPTURE, IDM_AUTOSTART,
             IDM_CHECK_UPDATES,
-            IDM_TOGGLE, IDM_EXIT
+            IDM_TOGGLE, IDM_EXIT,
+            IDM_MOOD_LAZY, IDM_MOOD_NORMAL, IDM_MOOD_LIVELY
         };
     }
 
@@ -1463,6 +1587,7 @@ struct App {
         st.cursorStyle = static_cast<int>(cursorStyle);
         st.yarnMode = static_cast<int>(yarnMode);
         st.followSpeed = static_cast<int>(followSpeed);
+        st.cursorDistDip = cursorDistDip;
         st.fpsCap = fpsCap;
         st.langMode = static_cast<int>(langMode);
         st.isEnglish = useEnglish();
@@ -1475,6 +1600,12 @@ struct App {
         st.autoStart = isAutoStartEnabled();
         st.userPaused = userPaused;
         st.autoPaused = autoPaused;
+        st.moodPreset = moodPreset;
+        st.mood = mood.state();
+        st.stats = moodStats;
+        SYSTEMTIME moodLt{};
+        GetLocalTime(&moodLt);
+        st.localHour = moodLt.wHour;
         return st;
     }
 
@@ -1503,6 +1634,13 @@ struct App {
             case IDM_FPS_AUTO:    fpsCap = 0;    savePrefsWithError(); break;
             case IDM_FPS_60:      fpsCap = 60;   savePrefsWithError(); break;
             case IDM_FPS_30:      fpsCap = 30;   savePrefsWithError(); break;
+            case IDM_MOOD_LAZY:
+            case IDM_MOOD_NORMAL:
+            case IDM_MOOD_LIVELY:
+                moodPreset = (cmdId == IDM_MOOD_LAZY) ? 1 : (cmdId == IDM_MOOD_LIVELY ? 3 : 2);
+                mood.setPreset(static_cast<cat::MoodPreset>(moodPreset));
+                savePrefsWithError();
+                break;
             case IDM_LANG_AUTO:
                 langMode = LangMode::Auto;
                 savePrefsWithError();
@@ -1721,6 +1859,11 @@ struct App {
                 followSpeed = cat::normalizeFollowSpeed(spd);
                 if (ctrl) ctrl->setFollowSpeed(followSpeed);
                 if (saveNow) savePrefs();
+            },
+            [this](int dip, bool saveNow) {
+                cursorDistDip = std::clamp(dip, 0, 160);
+                if (ctrl) ctrl->setCursorDistanceDip(cursorDistDip);
+                if (saveNow) savePrefs();
             });
     }
 
@@ -1823,18 +1966,44 @@ struct App {
         }
     }
 
+    // 大号系统指针会从热点向右下扩展，猫需要按它的额外占位后退（自定义指针是自绘的，不需要）。
+    double measureCursorGapDip() const {
+        if (cursorStyle != cat::CursorStyle::SystemNative) return 0.0;
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (!GetCursorInfo(&ci) || !ci.hCursor) return 0.0;
+        ICONINFO ii{};
+        if (!GetIconInfo(ci.hCursor, &ii)) return 0.0;
+        BITMAP bm{};
+        double px = 32.0;
+        if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm) == sizeof(bm)) {
+            px = static_cast<double>(std::max(bm.bmWidth, bm.bmHeight));
+        }
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        const double extraDip = px / std::max(dpiScale, 0.1) - 32.0;
+        return std::clamp(extraDip * 0.6, 0.0, 140.0);
+    }
+
+    void refreshCursorGap() {
+        if (ctrl) ctrl->setCursorGapDip(measureCursorGapDip());
+    }
+
     void ensureController(double dipX, double dipY, double now) {
         if (!ctrl) {
             ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false);
             ctrl->setBounds(viewW, viewH);
             ctrl->setFollowSpeed(followSpeed);
             ctrl->setFunAnimations(funAnimations);
+            ctrl->setCursorGapDip(measureCursorGapDip());
+            ctrl->setCursorDistanceDip(cursorDistDip);
             lastTickMs = now - 16.0;
         }
     }
 
     void beginYarn(double dipX, double dipY) {
         double scale = sizeVal / 100.0;
+        yarnIdleUntilMs = 0.0; // 真拖动优先于自己推球
         yarn.beginAt(dipX, dipY, viewW, viewH, scale);
         yarnActive = true;
         yarnHeld = true;
@@ -1845,6 +2014,24 @@ struct App {
         int physYarn = std::max(64, static_cast<int>(std::lround(box.yarnDip * dpiScale)));
         yarnWin.canvas().setScratch(&sharedScratch);
         yarnWin.ensureSize(physYarn, physYarn);
+    }
+
+    // 空闲推球：球从猫脚边出发绕一圈，转完按「松手」处理——淡出并带着圈速滚出去。
+    // 空闲推球：直接复用「左键按住拖动」那套动画——伸爪抓住球，球在爪子底下左右拨两下，
+    // 身体不转；拨完松爪，带着爪速滚出去。位置放在猫身前，摆动方向垂直于朝向。
+    void startIdleYarn(double now, const cat::CatController::FrameOut& p) {
+        const double scale = p.scale > 0.0 ? p.scale : sizeVal / 100.0;
+        const double yaw = p.pose.root.yaw;
+        const double front = 42.0 * scale;
+        yarnIdleCx = p.x + std::sin(yaw) * front;
+        yarnIdleCy = p.y + std::cos(yaw) * front * cat::YarnBall::SE;
+        yarnIdleR = 22.0 * scale;
+        yarnIdlePx = std::cos(yaw);                      // 垂直朝向 = 左右
+        yarnIdlePy = -std::sin(yaw) * cat::YarnBall::SE;
+        yarnIdleStartMs = now;
+        beginYarn(yarnIdleCx, yarnIdleCy); // 抓住球：held + grab + 窗口尺寸
+        yarnIdleUntilMs = now + cat::kIdleYarnMs;
+        logf("yarn idle-play at=(%.0f,%.0f) r=%.0f", yarnIdleCx, yarnIdleCy, yarnIdleR);
     }
 
     void releaseYarn(double now) {
@@ -1923,6 +2110,8 @@ struct App {
         yarnActive = false;
         yarnGrabbed = false;
         yarnZState = 0;
+        idleYarnPending = false;
+        yarnIdleUntilMs = 0.0;
         yarnWin.hide(true);
     }
 
@@ -2008,6 +2197,15 @@ struct App {
             updateMonitorFor(ev.pt);
             double dipX = (ev.pt.x - monRect.left) / dpiScale;
             double dipY = (ev.pt.y - monRect.top) / dpiScale;
+            if (ev.msg == WM_MOUSEWHEEL || ev.msg == WM_MOUSEHWHEEL) {
+                ++devLogWheel; // 滚轮只计数，快速滚动不刷日志
+            } else if (ev.msg == WM_LBUTTONDOWN || ev.msg == WM_RBUTTONDOWN ||
+                       ev.msg == WM_MBUTTONDOWN) {
+                logf("mouse %s pos=(%ld,%ld) dip=(%.0f,%.0f) dpi=%.2f",
+                     ev.msg == WM_LBUTTONDOWN ? "left"
+                         : (ev.msg == WM_RBUTTONDOWN ? "right" : "middle"),
+                     ev.pt.x, ev.pt.y, dipX, dipY, dpiScale);
+            }
             ensureController(dipX, dipY, now);
             lastMoveMs = now;
             lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
@@ -2145,7 +2343,14 @@ struct App {
         if (!hasPrevPt || prevPt.x != pt.x || prevPt.y != pt.y) {
             hasPrevPt = true;
             prevPt = pt;
+            // 指针重新动起来 = 上一次打盹结束，这里采一次真实闲置长度。
+            moodStats.sampleIdle((now - lastMoveMs) / 1000.0);
             lastMoveMs = now;
+            // 人一动就收球：空闲推球不该在指针旁边自己转。
+            if (yarnIdleUntilMs > 0.0) {
+                yarnIdleUntilMs = 0.0;
+                releaseYarn(now);
+            }
             lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
             updateMonitorFor(pt);
             double dipX = (pt.x - monRect.left) / dpiScale;
@@ -2153,6 +2358,19 @@ struct App {
             ensureController(dipX, dipY, now);
             ctrl->setScale(sizeVal / 100.0);
             ctrl->pointerMove(dipX, dipY, now);
+            // Cursor speed EWMA (DIP/s) drives energy and curiosity.
+            if (moodPrevCursorMs >= 0.0) {
+                const double dtMs = now - moodPrevCursorMs;
+                if (dtMs > 1.0) {
+                    const double dx = (pt.x - moodPrevCursorX) / dpiScale;
+                    const double dy = (pt.y - moodPrevCursorY) / dpiScale;
+                    const double speed = std::hypot(dx, dy) * 1000.0 / dtMs;
+                    cursorSpeedEwma += (speed - cursorSpeedEwma) * 0.2;
+                }
+            }
+            moodPrevCursorX = pt.x;
+            moodPrevCursorY = pt.y;
+            moodPrevCursorMs = now;
         }
 
         // Zero-hook rising-edge detection for Ctrl+C/X (backup to WM_CLIPBOARDUPDATE) and Ctrl+V paste!
@@ -2172,6 +2390,124 @@ struct App {
             prevCtrlCopyDown = false;
             prevCtrlPasteDown = false;
         }
+    }
+
+    static double moodBlendFor(cat::ClipId id) {
+        switch (id) {
+            case cat::ClipId::GroomPaw:
+            case cat::ClipId::Sit:          return 0.22;
+            case cat::ClipId::BigStretch:   return 0.18;
+            case cat::ClipId::Meow:         return 0.16;
+            case cat::ClipId::Roll:         return 0.15;
+            case cat::ClipId::Idle:         return 0.14;
+            case cat::ClipId::LieDown:      return 0.12;
+            case cat::ClipId::Purr360:
+            case cat::ClipId::HeadShake:    return 0.10;
+            case cat::ClipId::PounceWiggle: return 0.08;
+            default:                        return 0.16;
+        }
+    }
+
+    void updateMood(double now, double catDistDip) {
+        if (selfTest) return;
+        if (moodLastMs < 0.0) { moodLastMs = now; return; }
+        const double dt = std::clamp((now - moodLastMs) / 1000.0, 0.0, 0.25);
+        moodLastMs = now;
+        moodTickAccum += dt;
+        moodMinuteAccum += dt;
+        moodStatsSaveAccum += dt;
+
+        SYSTEMTIME lt{};
+        GetLocalTime(&lt);
+        const int today = lt.wYear * 10000 + lt.wMonth * 100 + lt.wDay;
+        moodStats.rollover(today); // 午夜一过就清「今日」，不必等下一次整分钟采样
+        if (moodMinuteAccum >= 60.0) {
+            moodMinuteAccum -= 60.0;
+            // 整分钟的平均活跃度 + 真实活跃秒数。以前只抽 60 秒边界那一瞬间的 EWMA，
+            // 鼠标停 5 秒就掉到 8%，导致「今日活跃」少算一半以上。
+            const double meanActivity =
+                moodMinuteSamples > 0 ? moodMinuteSpeedSum / moodMinuteSamples : 0.0;
+            moodStats.addMinute(lt.wHour, meanActivity, moodMinuteActiveSec, today);
+            logf("stats minute hour=%d act=%.2f activeSec=%.0f activeToday=%.0f idleEwma=%.1f",
+                 lt.wHour, meanActivity, moodMinuteActiveSec, moodStats.activeSecondsToday,
+                 moodStats.idleEwmaSeconds);
+            moodMinuteSpeedSum = 0.0;
+            moodMinuteActiveSec = 0.0;
+            moodMinuteSamples = 0;
+        }
+        if (moodStatsSaveAccum >= 300.0) {
+            moodStatsSaveAccum = 0.0;
+            logf("stats save ok=%d activeToday=%.0f", saveMoodStats() ? 1 : 0,
+                 moodStats.activeSecondsToday);
+        }
+
+        if (moodTickAccum < 1.0) return;
+        moodTickAccum = std::fmod(moodTickAccum, 1.0);
+        // 光标停住后速度 EWMA 必须回落，否则能量会被最后一段快速移动一直抬高。
+        if (moodPrevCursorMs >= 0.0 && now - moodPrevCursorMs > 200.0) cursorSpeedEwma *= 0.6;
+        // 5 秒滑动平均 + 1200 DIP/s 上限：1 Hz 采样会撞上「动/停」相位，
+        // 单个甩手尖峰就能把精力、好奇顶满，之后的曲线全是噪声。
+        const double speed = moodSpeed.push(cursorSpeedEwma);
+        // 1 Hz 采样整分钟，统计才能在整分钟边界给出真实平均值与活跃秒数。
+        const double activity = std::clamp(speed / 400.0, 0.0, 1.0);
+        moodMinuteSpeedSum += activity;
+        moodMinuteActiveSec += activity > 0.05 ? 1.0 : 0.0;
+        ++moodMinuteSamples;
+
+        cat::MoodInputs in;
+        in.cursorSpeedDipPerSec = speed;
+        in.idleSeconds = (now - lastMoveMs) / 1000.0;
+        // 键盘或鼠标最后一次输入距今。只取时间戳，不碰键值。
+        LASTINPUTINFO li{};
+        li.cbSize = sizeof(li);
+        in.inputIdleSeconds = GetLastInputInfo(&li)
+            ? static_cast<double>(GetTickCount() - li.dwTime) / 1000.0 : 0.0;
+        in.catDistDip = catDistDip;
+        in.hourActivity = moodStats.hour[static_cast<size_t>(lt.wHour)];
+        in.idleEwmaSeconds = moodStats.idleEwmaSeconds;
+        in.localHour = lt.wHour;
+        in.yarnGrabbed = yarnHeld;
+        mood.tick(in, 1.0);
+
+        // Drags, yarn play, the fun-animation switch and any recent cursor motion keep full control:
+        // 走路/奔跑时被换成舔爪这类原地动作，就会变成「只平移不动腿」。
+        if (!funAnimations || dragging || yarnHeld || !ctrl || in.idleSeconds < 2.0) return;
+        const cat::ClipId next = mood.decide(now / 1000.0, moodRng);
+        if (next != cat::ClipId::Count) {
+            const bool ok = ctrl->requestIdleAction(next, moodBlendFor(next));
+            // 鼠标静止时的扑击，顺手把毛线球推起来转一圈（球消失后不影响控制器状态）。
+            if (ok && next == cat::ClipId::PounceWiggle) idleYarnPending = true;
+            // 只在「换动作」或「刚被接受」时记一行：整夜睡觉时每秒一次的
+            // lieDown 请求会在 ok=1/0 之间反复跳，按 ok 变化记会刷爆日志。
+            const bool changed = static_cast<int>(next) != lastLogClip;
+            const bool becameAccepted = ok && !lastLogOk;
+            lastLogClip = static_cast<int>(next);
+            lastLogOk = ok;
+            if (changed || becameAccepted) {
+                logf("mood clip=%s ok=%d e=%.2f s=%.2f c=%.2f a=%.2f idle=%.0f input=%.0fs speed=%.0f hour=%d act=%.2f",
+                     cat::CatClips::instance().meta(next).name, ok ? 1 : 0,
+                     mood.state().energy, mood.state().sleepiness, mood.state().curiosity,
+                     mood.state().affection, in.idleSeconds, in.inputIdleSeconds, speed,
+                     in.localHour, in.hourActivity);
+            }
+        }
+    }
+
+    // 每 10 秒一行快照：够把「人在干什么」和「猫在干什么」对上，又不会写爆盘。
+    void logSample(double now, const cat::CatController::FrameOut& p) {
+        if (devLog == INVALID_HANDLE_VALUE || now < devLogNextMs) return;
+        devLogNextMs = now + 10000.0;
+        // 只取「最后一次输入距今多久」，不碰键值：要的是活动量，不是键内容。
+        LASTINPUTINFO li{};
+        li.cbSize = sizeof(li);
+        const double inputAge = GetLastInputInfo(&li)
+            ? static_cast<double>(GetTickCount() - li.dwTime) / 1000.0 : -1.0;
+        logf("sample state=%s tier=%d pos=(%.0f,%.0f)dip speed=%.0f idle=%.1f away=%.0f "
+             "input=%.1fs wheel=%d dpi=%.2f",
+             p.state, ctrl ? ctrl->motionTier() : -1, p.hotX, p.hotY, cursorSpeedEwma,
+             (now - lastMoveMs) / 1000.0, p.away / std::max(dpiScale, 0.1), inputAge,
+             devLogWheel, dpiScale);
+        devLogWheel = 0;
     }
 
     void renderFrame(double now) {
@@ -2216,8 +2552,16 @@ struct App {
             ctrl->setSystemLoading(false);
         }
 
+        // 空闲推球期间让猫原地转身盯着球（用上一帧球的落点，滞后 16 ms 无所谓）。
+        if (ctrl) {
+            ctrl->setYarnAim(yarnActive && yarnIdleUntilMs > now, yarn.x,
+                             yarn.z * cat::YarnBall::SE);
+        }
+
         const auto& p = ctrl->update(dt, now);
         controllerPerf.finish();
+        updateMood(now, p.away / dpiScale);
+        logSample(now, p);
 
         // 7) Zero-API taskbar edge perch check: if cursor rests near the bottom taskbar edge, dangle tail!
         if (!selfTest && funAnimations && (monRect.bottom - workRect.bottom) >= 16) {
@@ -2383,9 +2727,30 @@ struct App {
             resizeTugGrabbed = ctrl->setResizeTug(true);
         }
 
+        // 鼠标静止时自己推球：动作被接受后在这里落地，因为球的起点要用当前猫的位置。
+        if (idleYarnPending) {
+            idleYarnPending = false;
+            if (yarnMode != YarnMode::Disabled && !dragging && !hasOrigin && !yarnHeld && !yarnActive) {
+                startIdleYarn(now, p);
+            }
+        }
+
+        // 空闲推球结束：松爪，球带着爪速滚出去，再由后面的淡出逻辑收掉。
+        if (yarnIdleUntilMs > 0.0 && now >= yarnIdleUntilMs) {
+            yarnIdleUntilMs = 0.0;
+            releaseYarn(now);
+        }
+
         // Yarn ball window (only allocated & shown while dragging or fading out)
         if (yarnActive) {
-            if (yarnHeld) {
+            if (yarnIdleUntilMs > now) {
+                // 球在爪子底下左右拨；carry() 负责滚动和速度。
+                const double s = cat::idleYarnSweep(now - yarnIdleStartMs) * yarnIdleR;
+                yarn.carry(std::clamp(yarnIdleCx + s * yarnIdlePx, yarn.r, viewW - yarn.r),
+                           (std::clamp(yarnIdleCy + s * yarnIdlePy, yarn.r, viewH - yarn.r) +
+                            yarn.r * cat::YarnBall::CE) / cat::YarnBall::SE,
+                           dt);
+            } else if (yarnHeld) {
                 if (!yarnGrabbed) yarnGrabbed = ctrl->grab(yarn.r * 1.45 / p.scale, yarn.r * cat::YarnBall::CE);
                 yarnGripTime += dt;
                 double g = p.grip.valid ? p.grip.g : 0.0;
@@ -2773,6 +3138,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 g_app->checkFullscreen();
+                g_app->refreshCursorGap();
             }
             return 0;
         case WM_COMMAND:
@@ -3081,6 +3447,8 @@ int runRenderMenu(const std::wstring& outDir) {
     st.textFade = true;
     st.hideCapture = false;
     st.autoStart = true;
+    st.followSpeed = 130;
+    st.cursorDistDip = 96;
 
     std::vector<uint32_t> px;
     int w = 0, h = 0;
@@ -3118,6 +3486,24 @@ int runRenderMenu(const std::wstring& outDir) {
     st.opacityPct = 75;
     if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h, 6) ||
         !savePremulBgraAsPng(outDir + L"\\menu_opacity_zh.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    // 6) Dark ZH: "状态" mood bars + 24h activity
+    st.isEnglish = false;
+    st.mood.energy = 0.72;
+    st.mood.sleepiness = 0.18;
+    st.mood.curiosity = 0.63;
+    st.mood.affection = 0.45;
+    for (int hh = 0; hh < cat::MoodStats::kHours; ++hh) {
+        const double afternoon = std::exp(-std::pow(hh - 15.0, 2.0) / 26.0);
+        const double evening = std::exp(-std::pow(hh - 21.0, 2.0) / 12.0);
+        st.stats.hour[static_cast<size_t>(hh)] = std::clamp(0.15 + afternoon * 0.7 + evening * 0.5, 0.0, 1.0);
+    }
+    st.stats.idleEwmaSeconds = 252.0;
+    st.stats.activeSecondsToday = 11280.0;
+    st.localHour = 16;
+    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h, 8) ||
+        !savePremulBgraAsPng(outDir + L"\\menu_status_zh.png", px.data(), w, h, false)) {
         ok = false;
     }
     return ok ? 0 : 1;
@@ -3392,6 +3778,24 @@ int runSelfTest(HINSTANCE hInst) {
             app.cancelYarnImmediately();
             app.selfTestPrimaryDown = -1;
             app.prevAsyncPrimaryDown = false;
+        }
+
+        // 5) 空闲推球：复用拖动动画——抓住球、圆心在猫身前、到点松爪
+        {
+            app.yarnMode = YarnMode::HideOnFileDrag;
+            cat::CatController::FrameOut fp;
+            fp.x = 400.0;
+            fp.y = 300.0;
+            fp.scale = 0.78;
+            app.startIdleYarn(t, fp);
+            const bool okStart = app.yarnActive && app.yarnHeld &&
+                std::fabs(app.yarnIdleUntilMs - (t + cat::kIdleYarnMs)) < 1e-6 &&
+                std::hypot(app.yarnIdleCx - fp.x, app.yarnIdleCy - fp.y) < 45.0;
+            if (!okStart) yarnModeOk = false;
+            app.releaseYarn(t + cat::kIdleYarnMs);
+            if (!app.yarnActive || app.yarnHeld) yarnModeOk = false;
+            app.cancelYarnImmediately();
+            if (app.yarnActive || app.yarnIdleUntilMs != 0.0) yarnModeOk = false;
         }
     }
 
@@ -4293,6 +4697,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     auto freeArgs = [&]() { if (argv) LocalFree(argv); };
 
+    // 开发日志开关：CatCursor.exe --log  →  exe 同目录 catcursor.log。正常启动不会创建文件。
+    bool devLogEnabled = false;
+    for (int i = 1; i < argc; ++i) {
+        if (wcscmp(argv[i], L"--log") == 0) devLogEnabled = true;
+    }
+
     if (argc >= 2 && wcscmp(argv[1], L"--restore") == 0) {
         freeArgs();
         return cat::LaserCursor::restore() ? 0 : 1;
@@ -4343,6 +4753,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.hInst = hInst;
     app.lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
     app.loadPrefs();
+    app.moodRng = static_cast<uint32_t>(GetTickCount64()) | 1u; // 每次启动换一条随机序列
+    if (!app.selfTest) app.loadMoodStats();
+    if (devLogEnabled) {
+        app.openDevLog();
+        app.logf("start v%s prefs[coat=%s size=%d fps=%d cursor=%d mood=%d dist=%d] "
+                 "stats[day=%d active=%.0f idle=%.1f]",
+                 cat::kAppVersion, app.coatNameStr(), app.sizeVal, app.fpsCap,
+                 static_cast<int>(app.cursorStyle), app.moodPreset, app.cursorDistDip,
+                 app.moodStats.day, app.moodStats.activeSecondsToday, app.moodStats.idleEwmaSeconds);
+    }
     app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
     DWORD selfPid = GetCurrentProcessId();
@@ -4476,6 +4896,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     // Clean teardown & restore cursor
     app.closing = true;
+    if (!app.selfTest) app.saveMoodStats();
+    app.logf("exit activeToday=%.0f idleEwma=%.1f day=%d", app.moodStats.activeSecondsToday,
+             app.moodStats.idleEwmaSeconds, app.moodStats.day);
     app.trayMenu.close();
     if (app.clipListening) { RemoveClipboardFormatListener(app.msgHwnd); app.clipListening = false; }
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
@@ -4491,5 +4914,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (app.activeEvent) { CloseHandle(app.activeEvent); }
     CloseHandle(mutex);
     g_app = nullptr;
+    app.closeDevLog();
     return 0;
 }

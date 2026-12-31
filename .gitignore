@@ -18,9 +18,11 @@ preferences.txt
 test.log
 bench.log
 *.log
+*.log.old
 
 # Editor / IDE / OS
 .vs/
 .vscode/
 /.idea/
 .DS_Store
+mood_stats.txt
